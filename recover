@@ -24,49 +24,14 @@ def trim(text: str) -> str:
 
 #f'You are an expert OCR tool that can extract text from screenshot images of an emacs editor on MacOS. Extract all the text verbatim without adding any summaries, top-to-bottom, from this image of a fragment text. Ignore the colors or underlined text. Treat all text as monochrome. Make sure that the extracted text is indeed in the image. Do not output text that is not in the image. Do not make up any text or code as the output. Preserve the formatting by using markdown format. Note that the bottom of the image has a bar with the filename of the file that is being displayed plus metadata. For example, it will say something like "__init__.py (Python)    49:643:123:3%". Do not include the status bar text. If you think the last part of the text is from the status bar, make sure to omit it. Output the result as a json, with the text in field called "text" and the filename in field called "filename". Make sure the "text" output field is formatted as markdown to preserve the formatting in the image text. However, omit the markdown triple back-tick guard in the output. I do not need that to understand you. Do NOT suggest any sample output. If you cannot extract any text from the image, just return an empty value for "text" field in the json and nothing else. Separately, if the image looks like a screenshot of a filesystem directory listing from "ls -la", add a bool field "stop": true to the json.{input_text}\n\n{input_file}'
 
-SYSTEM = "You are an OCR text extractor for Emacs editor screenshots."
+SYSTEM = "OCR tool. Transcribe text from images to JSON."
 
 PROMPT = trim("""
-    Extract text from this Emacs screenshot image.
-
-    ## Instructions
-
-    1. Read all visible text from top to bottom
-    2. Copy text EXACTLY as shown - character for character
-    3. Preserve spacing and indentation
-    4. Ignore text colors and underlining
-
-    ## Do NOT include
-
-    - If present, the status bar text at the bottom (can show filename and metadata like `system_processor.py (Python)    49:643:123:Top`)
-    - Window borders or UI elements
-
-    ## Do NOT do
-
-    - Do not guess or complete partially visible text
-    - Do not add any text that is not in the image
-    - Do not fix typos or errors in the text
-    - Do not add explanations
-
-    ## Output
-
-    Return only valid JSON:
-
-    ```
-    {{"filename": "NAME_FROM_STATUS_BAR", "text": "EXTRACTED_TEXT_HERE", "stop": false}}
-    ```
-
-    - `filename`: The filename shown in the status bar as best you can make out
-    - `text`: The extracted text with formatting preserved. Empty string if nothing to extract.
-    - `stop`: Set to true ONLY if the image shows a directory listing (like `ls -la` output)
-
-    ## Example
-
-    If status bar shows: `recover.py (Python)  49:643:123:Top`
-
-    Then filename is: `"recover.py"`
-
-    ----
+    What text is in the monitor screenshot image? Transcribe exactly what you see.
+    Do not invent text. Do not add extra text.
+    Ignore any status bar at the very bottom of the screen. If status bar shows a filename, use it, otherwise use "unknown".
+    Return `"stop": true` if the image looks like a Unix `ls -la` directory listing.
+    Return: {{"filename":"...","text":"...","stop":...}}
     {input_text}
 """
 )
@@ -123,8 +88,6 @@ def process(input_file, batch, output_prefix) -> bool | None:
     os.makedirs(output_dir, exist_ok=True)
     err_file = f"{output_dir}/" + input_base + ".err"
 
-    breakpoint()#  @@@ adonhwang: 2025-11-29:
-
     input_text = get_input_text(input_file)
     if isinstance(input_text, Exception):
         e = input_text
@@ -146,8 +109,6 @@ def process(input_file, batch, output_prefix) -> bool | None:
             f.write("TIMEOUT: Command exceeded 5 minute limit\n")
         print(f"Timeout message written to: {err_file}", file=sys.stderr)
         return None
-
-    breakpoint()#  @@@ adonhwang: 2025-11-29:
 
     # Strip markdown code block formatting if present
     #output = result.stdout.strip()
@@ -207,7 +168,7 @@ def process(input_file, batch, output_prefix) -> bool | None:
     print(f"Appended to {filename}:\n---\n{text}\n---\n\n")
 
     if data.get("stop", False):
-        print("Stop flag encountered, incrementing batch.")
+        print(f"Stop flag encountered, incrementing batch: {output}")
         return True
     
     return False
@@ -224,6 +185,8 @@ def main(input_path, output_prefix):
         # Get all files in directory, sorted by filename
         files = sorted(os.listdir(input_path))
         for filename in files:
+            if filename.lower().endswith(".txt") or filename.lower().endswith(".zip"):
+                continue
             filepath = os.path.join(input_path, filename)
             if os.path.isfile(filepath):
                 stop = process(filepath, batch, output_prefix)
