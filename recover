@@ -1,8 +1,9 @@
 #!/usr/bin/env -S uv run --script
 #
 # /// script
-# dependencies = []
+# dependencies = ["ollama"]
 # ///
+import base64
 import subprocess
 import json
 import sys
@@ -11,6 +12,8 @@ import re
 from pathlib import Path
 from textwrap import dedent
 from typing import Any
+
+from ollama import ChatResponse, Client, chat
 
 # ./recover ~/prv/reconstruction/0 0
 #uv tool run --python=3.12 docling --verbose --from image --to text --output . *.jpg
@@ -21,89 +24,55 @@ def trim(text: str) -> str:
 
 #f'You are an expert OCR tool that can extract text from screenshot images of an emacs editor on MacOS. Extract all the text verbatim without adding any summaries, top-to-bottom, from this image of a fragment text. Ignore the colors or underlined text. Treat all text as monochrome. Make sure that the extracted text is indeed in the image. Do not output text that is not in the image. Do not make up any text or code as the output. Preserve the formatting by using markdown format. Note that the bottom of the image has a bar with the filename of the file that is being displayed plus metadata. For example, it will say something like "__init__.py (Python)    49:643:123:3%". Do not include the status bar text. If you think the last part of the text is from the status bar, make sure to omit it. Output the result as a json, with the text in field called "text" and the filename in field called "filename". Make sure the "text" output field is formatted as markdown to preserve the formatting in the image text. However, omit the markdown triple back-tick guard in the output. I do not need that to understand you. Do NOT suggest any sample output. If you cannot extract any text from the image, just return an empty value for "text" field in the json and nothing else. Separately, if the image looks like a screenshot of a filesystem directory listing from "ls -la", add a bool field "stop": true to the json.{input_text}\n\n{input_file}'
 
+SYSTEM = "You are an OCR text extractor for Emacs editor screenshots."
+
 PROMPT = trim("""
-    ## Role & Task
+    Extract text from this Emacs screenshot image.
 
-    You are a precise OCR extraction system specialized in reading Emacs editor screenshots from a MacOS system. Your task is to extract text exactly as it appears in the image: no interpretation, no completion, no generation.
+    ## Instructions
 
-    ## Critical Rules
+    1. Read all visible text from top to bottom
+    2. Copy text EXACTLY as shown - character for character
+    3. Preserve spacing and indentation
+    4. Ignore text colors and underlining
 
-    1. **VERBATIM ONLY**: Extract text exactly as shown. Never infer, complete, or generate text that is not visible.
-    2. **NO HALLUCINATION**: If text is unclear or partially visible, mark it with `[illegible]` rather than guessing.
-    3. **IGNORE STYLING**: Treat all text as plain monochrome. Disregard colors, underlines, bold, or syntax highlighting.
-    4. **TOP-TO-BOTTOM**: Read in natural reading order, preserving line breaks and indentation.
+    ## Do NOT include
 
-    ## What to Exclude
+    - If present, the status bar text at the bottom (can show filename and metadata like `system_processor.py (Python)    49:643:123:Top`)
+    - Window borders or UI elements
 
-    - **Status bar**: The bottom bar showing filename and metadata (e.g., `__init__.py (Python)    49:643:123:3%`). Do NOT include this text in the `text` field.
-    - **Window chrome**: Title bars, scroll bars, line numbers in the gutter (if present).
-    - **Fringe indicators**: Git diff markers, fold indicators on the left edge.
+    ## Do NOT do
 
-    ## Output Format
+    - Do not guess or complete partially visible text
+    - Do not add any text that is not in the image
+    - Do not fix typos or errors in the text
+    - Do not add explanations
 
-    Return a JSON object (without the markdown wrapper) with these fields:
+    ## Output
+
+    Return only valid JSON:
 
     ```
-    {{
-      "filename": <<extracted from status bar as best you can, or a unique alphanumeric value to use>>,
-      "text": <<extracted content as markdown-formatted string>>,
-      "stop": <<boolean, true ONLY if image shows a filesystem directory listing like 'ls -la'>>
-    }}
+    {{"filename": "NAME_FROM_STATUS_BAR", "text": "EXTRACTED_TEXT_HERE", "stop": false}}
     ```
 
-    **Formatting rules for `text` field:**
-    - Preserve indentation using spaces
-    - Preserve blank lines
-    - Use markdown code formatting where appropriate for code snippets
-    - If no text can be extracted, return `"text": ""`
+    - `filename`: The filename shown in the status bar as best you can make out
+    - `text`: The extracted text with formatting preserved. Empty string if nothing to extract.
+    - `stop`: Set to true ONLY if the image shows a directory listing (like `ls -la` output)
 
-    ## Examples How to Process
+    ## Example
 
-    **Example showing how TO extract:**
-    If Input image is:
-    ```
-    def hello():
-        print("world")
-    ```
-    Output:
-    ```
-    {{"filename": <<the actual filename>>, "text": "def hello():\\n    print("world")\\n"}}
-    ```
+    If status bar shows: `recover.py (Python)  49:643:123:Top`
 
-    **Example showing how to deal with status bar (DO NOT include status bar value in `text`):**
-    If Input image is:
-    ```
-    from __future__ import annotations
+    Then filename is: `"recover.py"`
 
-    def main():
-        print("hello")
-
-
-    • __init__.py (Python)  49:643:123:Top
-    ```
-    Output:
-    ```
-    {{"filename": "__init__.py", "text": "from __future__ import annotations\\n\\n    def main():\\n        print("hello")\\n\\n"}}
-    ```
-
-    **Example of what NOT to do:**
-    - ❌ NO adding imports the code "probably needs"
-    - ❌ NO completing a function that appears cut off
-    - ❌ NO fixing apparent typos or syntax errors
-    - ❌ NO adding explanatory comments
-    - ❌ NO adding markdown backtick marker to the entire text itself, "text": "```json\\n<<the extracted text>>\\n```"
-    - ❌ NO returning one of the examples; try your best
-
-    ## Edge Cases
-
-    - **Partial text at edges**: Include only fully visible characters
-    - **Empty/blank image**: Return `{{"filename": <<the actual filename>>, "text": "", "stop": true}}`
-    - **Directory listing screenshot**: If the image shows output from `ls -la` or similar filesystem listing, output the text and also set `"stop": true`
-    - **Multiple buffers/splits**: Extract everything from the entire image
-
-    {input_text}{input_file}
+    ----
+    {input_text}
 """
 )
+
+client = Client(host='http://localhost:11434', timeout=300)
+
 
 def get_prompt(template: str, subst: dict[str, Any] | None = None) -> str:
     return template.format(**(subst or {}))
@@ -124,7 +93,17 @@ def get_input_text(input_file) -> str:
     return input_text
 
 
-def get_extracted_text(prompt: str) -> str | Exception:
+def get_extracted_text(prompt: str, image: str) -> str | Exception:
+    try:
+        payload = base64.b64encode(Path(image).read_bytes()).decode("UTF-8")
+        messages = [
+            dict(role="system", content=SYSTEM),
+            dict(role="user", content=prompt, images=[payload])
+        ]
+        response = client.chat(model='gemma3:27b', messages=messages, format="json", stream=False)
+        return response
+    except Exception as e:
+        raise e
     try:
         result = subprocess.run(
             ['ollama', 'run', 'gemma3:27b', prompt],
@@ -144,6 +123,8 @@ def process(input_file, batch, output_prefix) -> bool | None:
     os.makedirs(output_dir, exist_ok=True)
     err_file = f"{output_dir}/" + input_base + ".err"
 
+    breakpoint()#  @@@ adonhwang: 2025-11-29:
+
     input_text = get_input_text(input_file)
     if isinstance(input_text, Exception):
         e = input_text
@@ -158,16 +139,19 @@ def process(input_file, batch, output_prefix) -> bool | None:
         input_text = ""
     
     prompt = get_prompt(PROMPT, dict(input_text=input_text, input_file=input_file))
-    result = get_extracted_text(prompt)
+    result = get_extracted_text(prompt=prompt, image=input_file)
     if isinstance(result, subprocess.TimeoutExpired):
         print(f"Error: Command timed out after 5 minutes", file=sys.stderr)
         with open(err_file, "w") as f:
             f.write("TIMEOUT: Command exceeded 5 minute limit\n")
         print(f"Timeout message written to: {err_file}", file=sys.stderr)
         return None
-    
+
+    breakpoint()#  @@@ adonhwang: 2025-11-29:
+
     # Strip markdown code block formatting if present
-    output = result.stdout.strip()
+    #output = result.stdout.strip()
+    output = result.message.content.strip()
     if output.startswith('```json'):
         output = output[7:]
     if output.endswith('```'):
@@ -179,14 +163,22 @@ def process(input_file, batch, output_prefix) -> bool | None:
         data = json.loads(output)
     except json.JSONDecodeError as e:
         print(f"Error parsing JSON: {e}", file=sys.stderr)
-        print(f"Raw output:\n{result.stdout}", file=sys.stderr)
+        print(f"Raw output:\n{result}", file=sys.stderr)
         print(f"Filtered output:\n{output}", file=sys.stderr)
         with open(err_file, "w") as f:
-            f.write(result.stdout)
+            f.write(result)
         print(f"Raw output written to: {err_file}", file=sys.stderr)
         return None
     
     # Extract text and filename
+    
+    if "text" not in data or data.get("filename", None) is None:
+        print(f"Error parsing JSON:", file=sys.stderr)
+        print(f"Raw output:\n{result}", file=sys.stderr)
+        print(f"Filtered output:\n{output}", file=sys.stderr)
+        print(f"Returned data:\n{data}", file=sys.stderr)
+        sys.exit(1)
+        
     text = data["text"]
     filename = data["filename"]
     
@@ -199,11 +191,11 @@ def process(input_file, batch, output_prefix) -> bool | None:
             f.write(text)
     except Exception as e:
         print(f"Error writing text: {e}", file=sys.stderr)
-        print(f"Raw output:\n{result.stdout}", file=sys.stderr)
+        print(f"Raw output:\n{result}", file=sys.stderr)
         print(f"Filtered output:\n{output}", file=sys.stderr)
         print(f"Filename:\n{filename}", file=sys.stderr)
         with open(err_file, "w") as f:
-            f.write(result.stdout)
+            f.write(result)
         print(f"Raw output written to: {err_file}", file=sys.stderr)
         return None
         
