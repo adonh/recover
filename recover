@@ -27,10 +27,11 @@ def trim(text: str) -> str:
 SYSTEM = "OCR tool. Transcribe text from images to JSON."
 
 PROMPT = trim("""
-    What text is in the monitor screenshot image? Transcribe exactly what you see.
-    Do not invent text. Do not add extra text.
-    Ignore any status bar at the very bottom of the screen. If status bar shows a filename, use it, otherwise use "unknown".
-    Return `"stop": true` if the image looks like a Unix `ls -la` directory listing.
+    What text is in this image? Transcribe exactly what you see.
+    Do not invent text. Include all text from all areas of the screen.
+    Ignore any status bar at the very bottom of the screen.
+    If status bar shows a filename, use it. Otherwise use "directory_listing".
+    Return `"stop": true` if the image looks like a unix `ls -la` directory listing.
     Return: {{"filename":"...","text":"...","stop":...}}
     {input_text}
 """
