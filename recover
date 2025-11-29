@@ -3,13 +3,14 @@
 # /// script
 # dependencies = ["ollama"]
 # ///
+import argparse
 import base64
 import subprocess
 import json
 import sys
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from enum import StrEnum, auto
 from pathlib import Path
 from textwrap import dedent
@@ -29,6 +30,24 @@ class Mode(StrEnum):
 @dataclass
 class Config:
     mode: Mode
+    model: str
+
+
+@dataclass
+class Data:
+    filename: str
+    text: str
+    stop: bool
+    input_file: Path
+    batch: int
+    orig_filename: str | None = None
+    error: str | None = None
+
+
+@dataclass
+class Extraction:
+    content: str
+    payload: Any
 
 
 def trim(text: str) -> str:
@@ -62,31 +81,31 @@ client = Client(host='http://localhost:11434', timeout=300)
 def get_prompt(template: str, subst: dict[str, Any] | None = None) -> str:
     return template.format(**(subst or {}))
 
-def get_input_text_core(input_file) -> str | Exception:
+def get_input_text_core(input_file: Path) -> str | Exception:
     return None
     try:
-        return Path(input_file).with_suffix(".txt").read_text()
+        return input_file.with_suffix(".txt").read_text()
     except FileNotFoundError:
         return None
     except Exception as e:
         return e
 
 
-def get_input_text(input_file) -> str:
+def get_input_text(input_file: Path) -> str:
     input_text = get_input_text_core(input_file)
     input_text = input_text and f" I tried to read the image myself and this is the text fragments I could make out. Note that the last part of the text is probably the status bar text instead of the actual text in the image. Only use the text fragments if you are having trouble understanding the image tex. Do not take my reading of the file too seriously. Just keep that in the back of your mind. More importantly, my reading of the fragments contains NO formatting. It is just the raw words at best. So just use the text fragments as hints to help you extract the text more accurately. Do not use the text fragments for any formatting decisions. Do not put much more weight into the values otherwise. Here are the fragments:\n```{input_text}\n```"
     return input_text
 
 
-def get_extracted_text(prompt: str, image: str) -> dict | Exception:
+def get_extracted_text(prompt: str, image: Path, config: Config) -> Extraction | Exception:
     try:
-        payload = base64.b64encode(Path(image).read_bytes()).decode("UTF-8")
+        payload = base64.b64encode(image.read_bytes()).decode("UTF-8")
         messages = [
             dict(role="system", content=SYSTEM),
             dict(role="user", content=prompt, images=[payload])
         ]
-        response = client.chat(model=MISTRAL, messages=messages, format="json", stream=False)
-        result = dict(content=response.message.content.strip(), payload=response)
+        response = client.chat(model=config.model, messages=messages, format="json", stream=False)
+        result = Extraction(content=response.message.content.strip(), payload=response)
         return result
     except Exception as e:
         raise e
@@ -97,60 +116,85 @@ def get_extracted_text(prompt: str, image: str) -> dict | Exception:
     #         text=True,
     #         timeout=300,
     #     )
-    #     result = dict(content=response.stdout.strip(), payload=response)
+    #     result = Extraction(content=response.stdout.strip(), payload=response)
     #     return result
     # except subprocess.TimeoutExpired as e:
     #     return e
 
 
-def write_output(data: dict[str, Any], result: str, output_prefix: str) -> None:
-    text = data["text"]
-    filename = data["filename"]
-    batch = data["batch"]
+def write_output(data: Data, result: str, output_prefix: str, input_base: str, config: Config) -> None:
+    text = data.text
+    filename = data.filename
+    batch = data.batch
     
-    output_dir = f"./output/{output_prefix}{batch:05d}"
-    
-    # Sanitize filename: strip parentheses and their contents, then trim whitespace
-    data["orig_filename"] = filename
-    data["filename"] = filename = re.sub(r'\([^)]*\)', '', filename).strip()
-    
-    # Append text to the file
-    output_target = f"{output_dir}/{filename}"
-    #output_target = Path(data["input_file"]).with_suffix(".json")
-    try:
-        with open(output_target, "a") as f:
-            f.write(text)
-            #f.write(json.dumps(data))
-    except Exception as e:
-        print(f"Error writing text: {e}", file=sys.stderr)
-        print(f"Raw output:\n{result}", file=sys.stderr)
-        print(f"Filtered output:\n{output}", file=sys.stderr)
-        print(f"Filename:\n{filename}", file=sys.stderr)
-        with open(err_file, "w") as f:
-            f.write(result)
-        print(f"Raw output written to: {err_file}", file=sys.stderr)
-        return None
+    if config.mode == Mode.JSON:
+        # JSON mode: write .json file alongside the input image
+        json_file = data.input_file.with_suffix('.json')
+        try:
+            json_file.write_text(json.dumps(asdict(data), indent=2, default=str))
+            print(f"Wrote JSON output to {json_file}")
+        except Exception as e:
+            print(f"Error writing JSON: {e}", file=sys.stderr)
+            # Even on error, try to write what we have with error info
+            try:
+                data.error = str(e)
+                json_file.write_text(json.dumps(asdict(data), indent=2, default=str))
+                print(f"Wrote JSON with error info to {json_file}", file=sys.stderr)
+            except Exception as e2:
+                print(f"Failed to write error JSON: {e2}", file=sys.stderr)
+    else:
+        # FILE mode: original behavior
+        output_dir = Path("./output") / f"{output_prefix}{batch:05d}"
         
-    # Write a 0-byte marker file
-    marker_file = f"{output_dir}/{filename}--{input_base}"
-    open(marker_file, "w").close()
-    
-    print(f"Appended to {filename}:\n---\n{text}\n---\n\n")
+        # Sanitize filename: strip parentheses and their contents, then trim whitespace
+        data.orig_filename = filename
+        data.filename = filename = re.sub(r'\([^)]*\)', '', filename).strip()
+        
+        # Append text to the file
+        output_target = output_dir / filename
+        try:
+            with output_target.open("a") as f:
+                f.write(text)
+        except Exception as e:
+            print(f"Error writing text: {e}", file=sys.stderr)
+            print(f"Raw output:\n{result}", file=sys.stderr)
+            print(f"Filename:\n{filename}", file=sys.stderr)
+            err_file = output_dir / (input_base.with_suffix(input_base.suffix + ".err"))
+            err_file.write_text(str(result))
+            print(f"Raw output written to: {err_file}", file=sys.stderr)
+            return None
+            
+        # Write a 0-byte marker file
+        marker_file = output_dir / f"{filename}--{input_base}"
+        marker_file.touch()
+        
+        print(f"Appended to {filename}:\n---\n{text}\n---\n\n")
 
-def process(input_file: str, batch: int, output_prefix: str) -> bool | None:
+def process(input_file: Path, batch: int, output_prefix: str, config: Config) -> bool | None:
     # Run shell command that outputs JSON
     print(f"= Processing {input_file} (batch {batch})\n")
-    input_base = os.path.basename(input_file)
-    output_dir = f"./output/{output_prefix}{batch:05d}"
-    os.makedirs(output_dir, exist_ok=True)
-    err_file = f"{output_dir}/" + input_base + ".err"
+    input_base = input_file.name
+    output_dir = Path("./output") / f"{output_prefix}{batch:05d}"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    err_file = output_dir / input_base.with_suffix(input_base.suffix + ".err")
 
     input_text = get_input_text(input_file)
     if isinstance(input_text, Exception):
         e = input_text
-        with open(err_file, "w") as f:
-            f.write(f"Error trying to read input text file: {e}\n")
-        print(f"Input text file read error {e} written to: {err_file}", file=sys.stderr)
+        if config.mode == Mode.JSON:
+            # Write error to JSON file
+            error_data = Data(
+                filename="",
+                text="",
+                stop=False,
+                input_file=input_file,
+                batch=batch,
+                error=f"Error reading input text file: {e}"
+            )
+            write_output(error_data, "", output_prefix, input_base, config)
+        else:
+            err_file.write_text(f"Error trying to read input text file: {e}\n")
+            print(f"Input text file read error {e} written to: {err_file}", file=sys.stderr)
         return None
 
     if isinstance(input_text, str):
@@ -159,16 +203,27 @@ def process(input_file: str, batch: int, output_prefix: str) -> bool | None:
         input_text = ""
     
     prompt = get_prompt(PROMPT, dict(input_text=input_text, input_file=input_file))
-    result = get_extracted_text(prompt=prompt, image=input_file)
+    result = get_extracted_text(prompt=prompt, image=input_file, config=config)
     if isinstance(result, subprocess.TimeoutExpired):
         print(f"Error: Command timed out after 5 minutes", file=sys.stderr)
-        with open(err_file, "w") as f:
-            f.write("TIMEOUT: Command exceeded 5 minute limit\n")
-        print(f"Timeout message written to: {err_file}", file=sys.stderr)
+        if config.mode == Mode.JSON:
+            # Write timeout error to JSON file
+            error_data = Data(
+                filename="",
+                text="",
+                stop=False,
+                input_file=input_file,
+                batch=batch,
+                error="TIMEOUT: Command exceeded 5 minute limit"
+            )
+            write_output(error_data, "", output_prefix, input_base, config)
+        else:
+            err_file.write_text("TIMEOUT: Command exceeded 5 minute limit\n")
+            print(f"Timeout message written to: {err_file}", file=sys.stderr)
         return None
 
     # Strip markdown code block formatting if present
-    output = result["content"]
+    output = result.content
     if output.startswith('```json'):
         output = output[7:]
     if output.endswith('```'):
@@ -177,52 +232,82 @@ def process(input_file: str, batch: int, output_prefix: str) -> bool | None:
     
     # Parse the JSON output
     try:
-        data = json.loads(output)
+        json_data = json.loads(output)
     except json.JSONDecodeError as e:
         print(f"Error parsing JSON: {e}", file=sys.stderr)
         print(f"Raw output:\n{result}", file=sys.stderr)
         print(f"Filtered output:\n{output}", file=sys.stderr)
-        with open(err_file, "w") as f:
-            f.write(result)
-        print(f"Raw output written to: {err_file}", file=sys.stderr)
+        if config.mode == Mode.JSON:
+            # Write parse error to JSON file
+            error_data = Data(
+                filename="",
+                text="",
+                stop=False,
+                input_file=input_file,
+                batch=batch,
+                error=f"JSON parse error: {e}"
+            )
+            write_output(error_data, str(result), output_prefix, input_base, config)
+        else:
+            err_file.write_text(str(result))
+            print(f"Raw output written to: {err_file}", file=sys.stderr)
         return None
     
     # Extract text and filename
     
-    if "text" not in data or data.get("filename", None) is None:
-        print(f"Error parsing JSON:", file=sys.stderr)
+    if "text" not in json_data or json_data.get("filename", None) is None:
+        print(f"Error: Missing required fields in JSON output", file=sys.stderr)
         print(f"Raw output:\n{result}", file=sys.stderr)
         print(f"Filtered output:\n{output}", file=sys.stderr)
-        print(f"Returned data:\n{data}", file=sys.stderr)
-        sys.exit(1)
+        print(f"Returned data:\n{json_data}", file=sys.stderr)
+        if config.mode == Mode.JSON:
+            # Write validation error to JSON file
+            error_data = Data(
+                filename=json_data.get("filename", ""),
+                text=json_data.get("text", ""),
+                stop=json_data.get("stop", False),
+                input_file=input_file,
+                batch=batch,
+                error="Missing required fields (text or filename) in extraction output"
+            )
+            write_output(error_data, str(result), output_prefix, input_base, config)
+            return None
+        else:
+            sys.exit(1)
 
-    data["input_file"] = input_file
-    data["batch"] = batch
-    write_output(data, result, output_prefix)
+    # Create Data instance
+    data = Data(
+        filename=json_data["filename"],
+        text=json_data.get("text", ""),
+        stop=json_data.get("stop", False),
+        input_file=input_file,
+        batch=batch
+    )
+    
+    write_output(data, result.content, output_prefix, input_base, config)
         
-    if data.get("stop", False):
+    if data.stop:
         print(f"Stop flag encountered, incrementing batch: {output}")
         return True
     
     return False
 
 
-def main(input_path, output_prefix):
+def main(input_path: Path, output_prefix: str, config: Config):
     batch = 0
     
     # Check if input is a single file or a directory
-    if os.path.isfile(input_path):
+    if input_path.is_file():
         # Process single file
-        process(input_path, batch, output_prefix)
-    elif os.path.isdir(input_path):
+        process(input_path, batch, output_prefix, config)
+    elif input_path.is_dir():
         # Get all files in directory, sorted by filename
-        files = sorted(os.listdir(input_path))
-        for filename in files:
-            if filename.lower().endswith(".txt") or filename.lower().endswith(".zip"):
+        files = sorted(input_path.iterdir(), key=lambda p: p.name)
+        for filepath in files:
+            if filepath.suffix.lower() in [".txt", ".zip"]:
                 continue
-            filepath = os.path.join(input_path, filename)
-            if os.path.isfile(filepath):
-                stop = process(filepath, batch, output_prefix)
+            if filepath.is_file():
+                stop = process(filepath, batch, output_prefix, config)
                 if stop:
                     batch += 1
     else:
@@ -231,10 +316,27 @@ def main(input_path, output_prefix):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        print(f"Usage: {sys.argv[0]} <input_file_or_directory> <output_prefix>", file=sys.stderr)
-        sys.exit(1)
-    main(os.path.expanduser(sys.argv[1]), sys.argv[2])
+    parser = argparse.ArgumentParser(description="OCR tool to extract text from images")
+    parser.add_argument("input_path", help="Input file or directory containing images")
+    parser.add_argument("output_prefix", help="Output prefix for organizing results")
+    parser.add_argument(
+        "-m", "--model",
+        choices=["gemma3:27b", "granite3.2-vision:2b", "llama3.2-vision:latest", "llava:13b", "mistral-small3.2:24b"],
+        default="mistral-small3.2:24b",
+        help="Model to use for text extraction (default: mistral-small3.2:24b)"
+    )
+    parser.add_argument(
+        "-o", "--output",
+        choices=["json", "file"],
+        default="file",
+        help="Output mode: 'file' creates organized directories, 'json' creates parallel .json files (default: file)"
+    )
+    
+    args = parser.parse_args()
+    
+    mode = Mode.JSON if args.output == "json" else Mode.FILE
+    config = Config(mode=mode, model=args.model)
+    main(Path(args.input_path).expanduser(), args.output_prefix, config)
     sys.exit(0)
 
 
