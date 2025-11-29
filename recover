@@ -9,6 +9,8 @@ import json
 import sys
 import os
 import re
+from dataclasses import dataclass
+from enum import StrEnum, auto
 from pathlib import Path
 from textwrap import dedent
 from typing import Any
@@ -19,15 +21,32 @@ from ollama import ChatResponse, Client, chat
 #uv tool run --python=3.12 docling --verbose --from image --to text --output . *.jpg
 
 
+class Mode(StrEnum):
+    JSON = auto()
+    FILE = auto()
+
+
+@dataclass
+class Config:
+    mode: Mode
+
+
 def trim(text: str) -> str:
     return dedent(text).strip()
 
 #f'You are an expert OCR tool that can extract text from screenshot images of an emacs editor on MacOS. Extract all the text verbatim without adding any summaries, top-to-bottom, from this image of a fragment text. Ignore the colors or underlined text. Treat all text as monochrome. Make sure that the extracted text is indeed in the image. Do not output text that is not in the image. Do not make up any text or code as the output. Preserve the formatting by using markdown format. Note that the bottom of the image has a bar with the filename of the file that is being displayed plus metadata. For example, it will say something like "__init__.py (Python)    49:643:123:3%". Do not include the status bar text. If you think the last part of the text is from the status bar, make sure to omit it. Output the result as a json, with the text in field called "text" and the filename in field called "filename". Make sure the "text" output field is formatted as markdown to preserve the formatting in the image text. However, omit the markdown triple back-tick guard in the output. I do not need that to understand you. Do NOT suggest any sample output. If you cannot extract any text from the image, just return an empty value for "text" field in the json and nothing else. Separately, if the image looks like a screenshot of a filesystem directory listing from "ls -la", add a bool field "stop": true to the json.{input_text}\n\n{input_file}'
 
+GEMMA = "gemma3:27b"
+GRANITE = "ibm/granite3.3-vision:2b"  # crashes
+GRANITE = "granite3.2-vision:2b"  # hallucinates
+LLAMA = "llama3.2-vision:latest"  # BAD!
+LLAVA = "llava:13b"  # NO GOOD
+MISTRAL = "mistral-small3.2:24b"  # pretty good
+
 SYSTEM = "OCR tool. Transcribe text from images to JSON."
 
 PROMPT = trim("""
-    What text is in this image? Transcribe exactly what you see.
+    What text is in this image? Transcribe exactly what you see. Keep formatting with markdown.
     Do not invent text. Include all text from all areas of the screen.
     Ignore any status bar at the very bottom of the screen.
     If status bar shows a filename, use it. Otherwise use "directory_listing".
@@ -59,29 +78,66 @@ def get_input_text(input_file) -> str:
     return input_text
 
 
-def get_extracted_text(prompt: str, image: str) -> str | Exception:
+def get_extracted_text(prompt: str, image: str) -> dict | Exception:
     try:
         payload = base64.b64encode(Path(image).read_bytes()).decode("UTF-8")
         messages = [
             dict(role="system", content=SYSTEM),
             dict(role="user", content=prompt, images=[payload])
         ]
-        response = client.chat(model='gemma3:27b', messages=messages, format="json", stream=False)
-        return response
+        response = client.chat(model=MISTRAL, messages=messages, format="json", stream=False)
+        result = dict(content=response.message.content.strip(), payload=response)
+        return result
     except Exception as e:
         raise e
-    try:
-        result = subprocess.run(
-            ['ollama', 'run', 'gemma3:27b', prompt],
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
-        return result
-    except subprocess.TimeoutExpired as e:
-        return e
+    # try:
+    #     response = subprocess.run(
+    #         ['ollama', 'run', GRANITE, prompt + "\n\n" + image],
+    #         capture_output=True,
+    #         text=True,
+    #         timeout=300,
+    #     )
+    #     result = dict(content=response.stdout.strip(), payload=response)
+    #     return result
+    # except subprocess.TimeoutExpired as e:
+    #     return e
 
-def process(input_file, batch, output_prefix) -> bool | None:
+
+def write_output(data: dict[str, Any], result: str, output_prefix: str) -> None:
+    text = data["text"]
+    filename = data["filename"]
+    batch = data["batch"]
+    
+    output_dir = f"./output/{output_prefix}{batch:05d}"
+    
+    # Sanitize filename: strip parentheses and their contents, then trim whitespace
+    data["orig_filename"] = filename
+    data["filename"] = filename = re.sub(r'\([^)]*\)', '', filename).strip()
+    
+    # Append text to the file
+    output_target = f"{output_dir}/{filename}"
+    #output_target = Path(data["input_file"]).with_suffix(".json")
+    try:
+        with open(output_target, "a") as f:
+            f.write(text)
+            #f.write(json.dumps(data))
+    except Exception as e:
+        print(f"Error writing text: {e}", file=sys.stderr)
+        print(f"Raw output:\n{result}", file=sys.stderr)
+        print(f"Filtered output:\n{output}", file=sys.stderr)
+        print(f"Filename:\n{filename}", file=sys.stderr)
+        with open(err_file, "w") as f:
+            f.write(result)
+        print(f"Raw output written to: {err_file}", file=sys.stderr)
+        return None
+        
+    # Write a 0-byte marker file
+    marker_file = f"{output_dir}/{filename}--{input_base}"
+    open(marker_file, "w").close()
+    
+    print(f"Appended to {filename}:\n---\n{text}\n---\n\n")
+
+def process(input_file: str, batch: int, output_prefix: str) -> bool | None:
     # Run shell command that outputs JSON
     print(f"= Processing {input_file} (batch {batch})\n")
     input_base = os.path.basename(input_file)
@@ -112,8 +168,7 @@ def process(input_file, batch, output_prefix) -> bool | None:
         return None
 
     # Strip markdown code block formatting if present
-    #output = result.stdout.strip()
-    output = result.message.content.strip()
+    output = result["content"]
     if output.startswith('```json'):
         output = output[7:]
     if output.endswith('```'):
@@ -140,34 +195,11 @@ def process(input_file, batch, output_prefix) -> bool | None:
         print(f"Filtered output:\n{output}", file=sys.stderr)
         print(f"Returned data:\n{data}", file=sys.stderr)
         sys.exit(1)
-        
-    text = data["text"]
-    filename = data["filename"]
-    
-    # Sanitize filename: strip parentheses and their contents, then trim whitespace
-    filename = re.sub(r'\([^)]*\)', '', filename).strip()
-    
-    # Append text to the file
-    try:
-        with open(f"{output_dir}/{filename}", "a") as f:
-            f.write(text)
-    except Exception as e:
-        print(f"Error writing text: {e}", file=sys.stderr)
-        print(f"Raw output:\n{result}", file=sys.stderr)
-        print(f"Filtered output:\n{output}", file=sys.stderr)
-        print(f"Filename:\n{filename}", file=sys.stderr)
-        with open(err_file, "w") as f:
-            f.write(result)
-        print(f"Raw output written to: {err_file}", file=sys.stderr)
-        return None
-        
-    
-    # Write a 0-byte marker file
-    marker_file = f"{output_dir}/{filename}--{input_base}"
-    open(marker_file, "w").close()
-    
-    print(f"Appended to {filename}:\n---\n{text}\n---\n\n")
 
+    data["input_file"] = input_file
+    data["batch"] = batch
+    write_output(data, result, output_prefix)
+        
     if data.get("stop", False):
         print(f"Stop flag encountered, incrementing batch: {output}")
         return True
