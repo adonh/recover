@@ -9,10 +9,91 @@ import sys
 import os
 import re
 from pathlib import Path
+from textwrap import dedent
+from typing import Any
 
 # ./recover ~/prv/reconstruction/0 0
 #uv tool run --python=3.12 docling --verbose --from image --to text --output . *.jpg
 
+
+def trim(text: str) -> str:
+    return dedent(text).strip()
+
+#f'You are an expert OCR tool that can extract text from screenshot images of an emacs editor on MacOS. Extract all the text verbatim without adding any summaries, top-to-bottom, from this image of a fragment text. Ignore the colors or underlined text. Treat all text as monochrome. Make sure that the extracted text is indeed in the image. Do not output text that is not in the image. Do not make up any text or code as the output. Preserve the formatting by using markdown format. Note that the bottom of the image has a bar with the filename of the file that is being displayed plus metadata. For example, it will say something like "__init__.py (Python)    49:643:123:3%". Do not include the status bar text. If you think the last part of the text is from the status bar, make sure to omit it. Output the result as a json, with the text in field called "text" and the filename in field called "filename". Make sure the "text" output field is formatted as markdown to preserve the formatting in the image text. However, omit the markdown triple back-tick guard in the output. I do not need that to understand you. Do NOT suggest any sample output. If you cannot extract any text from the image, just return an empty value for "text" field in the json and nothing else. Separately, if the image looks like a screenshot of a filesystem directory listing from "ls -la", add a bool field "stop": true to the json.{input_text}\n\n{input_file}'
+
+PROMPT = trim("""
+    # Role & Task
+
+    You are a precise OCR extraction system specialized in reading Emacs editor screenshots on MacOS. Your task is to extract text exactly as it appears in the image—no interpretation, no completion, no generation.
+
+    # Critical Rules
+
+    1. **VERBATIM ONLY**: Extract text exactly as shown. Never infer, complete, or generate text that is not visible.
+    2. **NO HALLUCINATION**: If text is unclear or partially visible, mark it with `[illegible]` rather than guessing.
+    3. **IGNORE STYLING**: Treat all text as plain monochrome. Disregard colors, underlines, bold, or syntax highlighting.
+    4. **TOP-TO-BOTTOM**: Read in natural reading order, preserving line breaks and indentation.
+
+    # What to Exclude
+
+    - **Status bar**: The bottom bar showing filename and metadata (e.g., `__init__.py (Python) 49:643:123:3%`). Do NOT include this text in the `text` field.
+    - **Window chrome**: Title bars, scroll bars, line numbers in the gutter (if present).
+    - **Fringe indicators**: Git diff markers, fold indicators on the left edge.
+
+    # Output Format
+
+    Return a JSON object with these fields:
+
+    ```json
+    {{
+      "filename": "<extracted from status bar, or null if not visible>",
+      "text": "<extracted content as markdown-formatted string>",
+      "stop": <boolean, true ONLY if image shows a filesystem directory listing like 'ls -la'>
+    }}
+    ```
+
+    **Formatting rules for `text` field:**
+    - Preserve indentation using spaces
+    - Preserve blank lines
+    - Use markdown code formatting where appropriate for code snippets
+    - Do NOT wrap the entire output in triple backticks
+    - If no text can be extracted, return `"text": ""`
+
+    # Examples
+
+    **Example status bar (DO NOT include in `text`):**
+    ```
+    -UUU:%%--F1  recover      Bot L145   (Fundamental)
+    ```
+    Extract `"filename": "recover"` from this.
+
+    **Example of what TO extract:**
+    If you see Python code like:
+    ```
+    def hello():
+        print("world")
+    ```
+    Return exactly that, preserving the 4-space indent.
+
+    **Example of what NOT to do:**
+    - ❌ Adding imports the code "probably needs"
+    - ❌ Completing a function that appears cut off
+    - ❌ Fixing apparent typos or syntax errors
+    - ❌ Adding explanatory comments
+
+    # Edge Cases
+
+    - **Partial text at edges**: Include only fully visible characters
+    - **Empty/blank image**: Return `{{"filename": null, "text": "", "stop": false}}`
+    - **Directory listing screenshot**: If the image shows output from `ls -la` or similar filesystem listing, set `"stop": true`
+    - **Multiple buffers/splits**: Extract from the primary/largest visible buffer only
+
+    {input_text}{input_file.trim()}
+"""
+)
+
+def get_prompt(template: str, subst: dict[str, Any] | None = None) -> str:
+    breakpoint()#  @@@ adonhwang: 2025-11-29:
+    return template.format(**(subst or {}))
 
 def get_input_text(input_file) -> str | Exception:
     return None
@@ -45,8 +126,9 @@ def process(input_file, batch, output_prefix) -> bool | None:
     input_text = input_text and f" I tried to read the image myself and this is the text fragments I could make out. Note that the last part of the text is probably the status bar text instead of the actual text in the image. Only use the text fragments if you are having trouble understanding the image tex. Do not take my reading of the file too seriously. Just keep that in the back of your mind. More importantly, my reading of the fragments contains NO formatting. It is just the raw words at best. So just use the text fragments as hints to help you extract the text more accurately. Do not use the text fragments for any formatting decisions. Do not put much more weight into the values otherwise. Here are the fragments:\n```{input_text}\n```" or ""
     
     try:
+        prompt = get_prompt(PROMPT, dict(input_text=input_text, input_file=input_file))
         result = subprocess.run(
-            ['ollama', 'run', 'gemma3:27b', f'You are an expert OCR tool that can extract text from images. Extract all the text verbatim without adding any summaries, top-to-bottom, from this image of a fragment text. Ignore the colors or underlined text. Treat all text as monochrome. Double check that the extracted text is indeed in the image. Do not output text that is not in the image. Do not make up any text or code. Preserve the formatting. The bottom of the image has a bar with the filename of the file that is being displayed. Do not include the text in the status bar. If you think the last part of the text is from the status bar, make sure to omit it. Output the result as a json, with the text in field called "text" and the filename in field called "filename". That way, I can write the text to a file that matches the filename. Make sure the "text" output field is formatted as markdown to preserve the formatting in the image text. However, omit the markdown triple back-tick guard in the output. I do not need that to understand you. Do not suggest any sample output. Only report what is in the image. If you cannot extract any text from the image, just return an empty value for "text" field. If the image looks like a directory listing from "ls -la", add a bool field "stop": true to the json.{input_text}\n\n{input_file}'],
+            ['ollama', 'run', 'gemma3:27b', prompt],
             capture_output=True,
             text=True,
             timeout=300
@@ -137,7 +219,7 @@ if __name__ == "__main__":
     if len(sys.argv) != 3:
         print(f"Usage: {sys.argv[0]} <input_file_or_directory> <output_prefix>", file=sys.stderr)
         sys.exit(1)
-    main(sys.argv[1], sys.argv[2])
+    main(os.path.expanduser(sys.argv[1]), sys.argv[2])
     sys.exit(0)
 
 
