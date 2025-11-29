@@ -1,0 +1,144 @@
+#!/usr/bin/env -S uv run --script
+#
+# /// script
+# dependencies = []
+# ///
+import subprocess
+import json
+import sys
+import os
+import re
+from pathlib import Path
+
+# ./recover ~/prv/reconstruction/0 0
+#uv tool run --python=3.12 docling --verbose --from image --to text --output . *.jpg
+
+
+def get_input_text(input_file) -> str | Exception:
+    return None
+    try:
+        return Path(input_file).with_suffix(".txt").read_text()
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        return e
+
+
+def process(input_file, batch, output_prefix) -> bool | None:
+    # Run shell command that outputs JSON
+    print(f"= Processing {input_file} (batch {batch})\n")
+    input_base = os.path.basename(input_file)
+    output_dir = f"./output/{output_prefix}{batch:05d}"
+    os.makedirs(output_dir, exist_ok=True)
+    err_file = f"{output_dir}/" + input_base + ".err"
+
+    input_text = get_input_text(input_file)
+    if isinstance(input_text, Exception):
+        e = input_text
+        with open(err_file, "w") as f:
+            f.write(f"Error trying to read input text file: {e}\n")
+        print(f"Input text file read error {e} written to: {err_file}", file=sys.stderr)
+        return None
+
+    if False:
+        print(f"Retrieved input text:\n---\n{input_text}\n---\n\n")    
+    input_text = input_text and f" I tried to read the image myself and this is the text fragments I could make out. Note that the last part of the text is probably the status bar text instead of the actual text in the image. Only use the text fragments if you are having trouble understanding the image tex. Do not take my reading of the file too seriously. Just keep that in the back of your mind. More importantly, my reading of the fragments contains NO formatting. It is just the raw words at best. So just use the text fragments as hints to help you extract the text more accurately. Do not use the text fragments for any formatting decisions. Do not put much more weight into the values otherwise. Here are the fragments:\n```{input_text}\n```" or ""
+    
+    try:
+        result = subprocess.run(
+            ['ollama', 'run', 'gemma3:27b', f'You are an expert OCR tool that can extract text from images. Extract all the text verbatim without adding any summaries, top-to-bottom, from this image of a fragment text. Ignore the colors or underlined text. Treat all text as monochrome. Double check that the extracted text is indeed in the image. Do not output text that is not in the image. Do not make up any text or code. Preserve the formatting. The bottom of the image has a bar with the filename of the file that is being displayed. Do not include the text in the status bar. If you think the last part of the text is from the status bar, make sure to omit it. Output the result as a json, with the text in field called "text" and the filename in field called "filename". That way, I can write the text to a file that matches the filename. Make sure the "text" output field is formatted as markdown to preserve the formatting in the image text. However, omit the markdown triple back-tick guard in the output. I do not need that to understand you. Do not suggest any sample output. Only report what is in the image. If you cannot extract any text from the image, just return an empty value for "text" field. If the image looks like a directory listing from "ls -la", add a bool field "stop": true to the json.{input_text}\n\n{input_file}'],
+            capture_output=True,
+            text=True,
+            timeout=300
+        )
+    except subprocess.TimeoutExpired:
+        print(f"Error: Command timed out after 5 minutes", file=sys.stderr)
+        with open(err_file, "w") as f:
+            f.write("TIMEOUT: Command exceeded 5 minute limit\n")
+        print(f"Timeout message written to: {err_file}", file=sys.stderr)
+        return None
+    
+    # Strip markdown code block formatting if present
+    output = result.stdout.strip()
+    if output.startswith('```json\n'):
+        output = output[8:]
+    if output.endswith('```'):
+        output = output[:-3]
+    
+    # Parse the JSON output
+    try:
+        data = json.loads(output)
+    except json.JSONDecodeError as e:
+        print(f"Error parsing JSON: {e}", file=sys.stderr)
+        print(f"Raw output:\n{result.stdout}", file=sys.stderr)
+        print(f"Filtered output:\n{output}", file=sys.stderr)
+        with open(err_file, "w") as f:
+            f.write(result.stdout)
+        print(f"Raw output written to: {err_file}", file=sys.stderr)
+        return None
+    
+    # Extract text and filename
+    text = data["text"]
+    filename = data["filename"]
+    
+    # Sanitize filename: strip parentheses and their contents, then trim whitespace
+    filename = re.sub(r'\([^)]*\)', '', filename).strip()
+    
+    # Append text to the file
+    try:
+        with open(f"{output_dir}/{filename}", "a") as f:
+            f.write(text)
+    except Exception as e:
+        print(f"Error writing text: {e}", file=sys.stderr)
+        print(f"Raw output:\n{result.stdout}", file=sys.stderr)
+        print(f"Filtered output:\n{output}", file=sys.stderr)
+        print(f"Filename:\n{filename}", file=sys.stderr)
+        with open(err_file, "w") as f:
+            f.write(result.stdout)
+        print(f"Raw output written to: {err_file}", file=sys.stderr)
+        return None
+        
+    
+    # Write a 0-byte marker file
+    marker_file = f"{output_dir}/{filename}--{input_base}"
+    open(marker_file, "w").close()
+    
+    print(f"Appended to {filename}:\n---\n{text}\n---\n\n")
+
+    if data.get("stop", False):
+        print("Stop flag encountered, incrementing batch.")
+        return True
+    
+    return False
+
+
+def main(input_path, output_prefix):
+    batch = 0
+    
+    # Check if input is a single file or a directory
+    if os.path.isfile(input_path):
+        # Process single file
+        process(input_path, batch, output_prefix)
+    elif os.path.isdir(input_path):
+        # Get all files in directory, sorted by filename
+        files = sorted(os.listdir(input_path))
+        for filename in files:
+            filepath = os.path.join(input_path, filename)
+            if os.path.isfile(filepath):
+                stop = process(filepath, batch, output_prefix)
+                if stop:
+                    batch += 1
+    else:
+        print(f"Error: {input_path} is not a valid file or directory", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        print(f"Usage: {sys.argv[0]} <input_file_or_directory> <output_prefix>", file=sys.stderr)
+        sys.exit(1)
+    main(sys.argv[1], sys.argv[2])
+    sys.exit(0)
+
+
+#for f in ~/prv/reconstruction/PXL_20251125_022724846.jpg
