@@ -22,32 +22,32 @@ def trim(text: str) -> str:
 #f'You are an expert OCR tool that can extract text from screenshot images of an emacs editor on MacOS. Extract all the text verbatim without adding any summaries, top-to-bottom, from this image of a fragment text. Ignore the colors or underlined text. Treat all text as monochrome. Make sure that the extracted text is indeed in the image. Do not output text that is not in the image. Do not make up any text or code as the output. Preserve the formatting by using markdown format. Note that the bottom of the image has a bar with the filename of the file that is being displayed plus metadata. For example, it will say something like "__init__.py (Python)    49:643:123:3%". Do not include the status bar text. If you think the last part of the text is from the status bar, make sure to omit it. Output the result as a json, with the text in field called "text" and the filename in field called "filename". Make sure the "text" output field is formatted as markdown to preserve the formatting in the image text. However, omit the markdown triple back-tick guard in the output. I do not need that to understand you. Do NOT suggest any sample output. If you cannot extract any text from the image, just return an empty value for "text" field in the json and nothing else. Separately, if the image looks like a screenshot of a filesystem directory listing from "ls -la", add a bool field "stop": true to the json.{input_text}\n\n{input_file}'
 
 PROMPT = trim("""
-    # Role & Task
+    ## Role & Task
 
-    You are a precise OCR extraction system specialized in reading Emacs editor screenshots on MacOS. Your task is to extract text exactly as it appears in the image—no interpretation, no completion, no generation.
+    You are a precise OCR extraction system specialized in reading Emacs editor screenshots from a MacOS system. Your task is to extract text exactly as it appears in the image: no interpretation, no completion, no generation.
 
-    # Critical Rules
+    ## Critical Rules
 
     1. **VERBATIM ONLY**: Extract text exactly as shown. Never infer, complete, or generate text that is not visible.
     2. **NO HALLUCINATION**: If text is unclear or partially visible, mark it with `[illegible]` rather than guessing.
     3. **IGNORE STYLING**: Treat all text as plain monochrome. Disregard colors, underlines, bold, or syntax highlighting.
     4. **TOP-TO-BOTTOM**: Read in natural reading order, preserving line breaks and indentation.
 
-    # What to Exclude
+    ## What to Exclude
 
-    - **Status bar**: The bottom bar showing filename and metadata (e.g., `__init__.py (Python) 49:643:123:3%`). Do NOT include this text in the `text` field.
+    - **Status bar**: The bottom bar showing filename and metadata (e.g., `__init__.py (Python)    49:643:123:3%`). Do NOT include this text in the `text` field.
     - **Window chrome**: Title bars, scroll bars, line numbers in the gutter (if present).
     - **Fringe indicators**: Git diff markers, fold indicators on the left edge.
 
-    # Output Format
+    ## Output Format
 
-    Return a JSON object with these fields:
+    Return a JSON object (without the markdown wrapper) with these fields:
 
-    ```json
+    ```
     {{
-      "filename": "<extracted from status bar, or null if not visible>",
-      "text": "<extracted content as markdown-formatted string>",
-      "stop": <boolean, true ONLY if image shows a filesystem directory listing like 'ls -la'>
+      "filename": <<extracted from status bar as best you can, or a unique alphanumeric value to use>>,
+      "text": <<extracted content as markdown-formatted string>>,
+      "stop": <<boolean, true ONLY if image shows a filesystem directory listing like 'ls -la'>>
     }}
     ```
 
@@ -55,47 +55,60 @@ PROMPT = trim("""
     - Preserve indentation using spaces
     - Preserve blank lines
     - Use markdown code formatting where appropriate for code snippets
-    - Do NOT wrap the entire output in triple backticks
     - If no text can be extracted, return `"text": ""`
 
-    # Examples
+    ## Examples How to Process
 
-    **Example status bar (DO NOT include in `text`):**
-    ```
-    -UUU:%%--F1  recover      Bot L145   (Fundamental)
-    ```
-    Extract `"filename": "recover"` from this.
-
-    **Example of what TO extract:**
-    If you see Python code like:
+    **Example showing how TO extract:**
+    If Input image is:
     ```
     def hello():
         print("world")
     ```
-    Return exactly that, preserving the 4-space indent.
+    Output:
+    ```
+    {{"filename": <<the actual filename>>, "text": "def hello():\\n    print("world")\\n"}}
+    ```
+
+    **Example showing how to deal with status bar (DO NOT include status bar value in `text`):**
+    If Input image is:
+    ```
+    from __future__ import annotations
+
+    def main():
+        print("hello")
+
+
+    • __init__.py (Python)  49:643:123:Top
+    ```
+    Output:
+    ```
+    {{"filename": "__init__.py", "text": "from __future__ import annotations\\n\\n    def main():\\n        print("hello")\\n\\n"}}
+    ```
 
     **Example of what NOT to do:**
-    - ❌ Adding imports the code "probably needs"
-    - ❌ Completing a function that appears cut off
-    - ❌ Fixing apparent typos or syntax errors
-    - ❌ Adding explanatory comments
+    - ❌ NO adding imports the code "probably needs"
+    - ❌ NO completing a function that appears cut off
+    - ❌ NO fixing apparent typos or syntax errors
+    - ❌ NO adding explanatory comments
+    - ❌ NO adding markdown backtick marker to the entire text itself, "text": "```json\\n<<the extracted text>>\\n```"
+    - ❌ NO returning one of the examples; try your best
 
-    # Edge Cases
+    ## Edge Cases
 
     - **Partial text at edges**: Include only fully visible characters
-    - **Empty/blank image**: Return `{{"filename": null, "text": "", "stop": false}}`
-    - **Directory listing screenshot**: If the image shows output from `ls -la` or similar filesystem listing, set `"stop": true`
-    - **Multiple buffers/splits**: Extract from the primary/largest visible buffer only
+    - **Empty/blank image**: Return `{{"filename": <<the actual filename>>, "text": "", "stop": true}}`
+    - **Directory listing screenshot**: If the image shows output from `ls -la` or similar filesystem listing, output the text and also set `"stop": true`
+    - **Multiple buffers/splits**: Extract everything from the entire image
 
-    {input_text}{input_file.trim()}
+    {input_text}{input_file}
 """
 )
 
 def get_prompt(template: str, subst: dict[str, Any] | None = None) -> str:
-    breakpoint()#  @@@ adonhwang: 2025-11-29:
     return template.format(**(subst or {}))
 
-def get_input_text(input_file) -> str | Exception:
+def get_input_text_core(input_file) -> str | Exception:
     return None
     try:
         return Path(input_file).with_suffix(".txt").read_text()
@@ -104,6 +117,24 @@ def get_input_text(input_file) -> str | Exception:
     except Exception as e:
         return e
 
+
+def get_input_text(input_file) -> str:
+    input_text = get_input_text_core(input_file)
+    input_text = input_text and f" I tried to read the image myself and this is the text fragments I could make out. Note that the last part of the text is probably the status bar text instead of the actual text in the image. Only use the text fragments if you are having trouble understanding the image tex. Do not take my reading of the file too seriously. Just keep that in the back of your mind. More importantly, my reading of the fragments contains NO formatting. It is just the raw words at best. So just use the text fragments as hints to help you extract the text more accurately. Do not use the text fragments for any formatting decisions. Do not put much more weight into the values otherwise. Here are the fragments:\n```{input_text}\n```"
+    return input_text
+
+
+def get_extracted_text(prompt: str) -> str | Exception:
+    try:
+        result = subprocess.run(
+            ['ollama', 'run', 'gemma3:27b', prompt],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        return result
+    except subprocess.TimeoutExpired as e:
+        return e
 
 def process(input_file, batch, output_prefix) -> bool | None:
     # Run shell command that outputs JSON
@@ -121,19 +152,14 @@ def process(input_file, batch, output_prefix) -> bool | None:
         print(f"Input text file read error {e} written to: {err_file}", file=sys.stderr)
         return None
 
-    if False:
-        print(f"Retrieved input text:\n---\n{input_text}\n---\n\n")    
-    input_text = input_text and f" I tried to read the image myself and this is the text fragments I could make out. Note that the last part of the text is probably the status bar text instead of the actual text in the image. Only use the text fragments if you are having trouble understanding the image tex. Do not take my reading of the file too seriously. Just keep that in the back of your mind. More importantly, my reading of the fragments contains NO formatting. It is just the raw words at best. So just use the text fragments as hints to help you extract the text more accurately. Do not use the text fragments for any formatting decisions. Do not put much more weight into the values otherwise. Here are the fragments:\n```{input_text}\n```" or ""
+    if isinstance(input_text, str):
+        print(f"Retrieved input text:\n---\n{input_text}\n---\n\n")
+    else:
+        input_text = ""
     
-    try:
-        prompt = get_prompt(PROMPT, dict(input_text=input_text, input_file=input_file))
-        result = subprocess.run(
-            ['ollama', 'run', 'gemma3:27b', prompt],
-            capture_output=True,
-            text=True,
-            timeout=300
-        )
-    except subprocess.TimeoutExpired:
+    prompt = get_prompt(PROMPT, dict(input_text=input_text, input_file=input_file))
+    result = get_extracted_text(prompt)
+    if isinstance(result, subprocess.TimeoutExpired):
         print(f"Error: Command timed out after 5 minutes", file=sys.stderr)
         with open(err_file, "w") as f:
             f.write("TIMEOUT: Command exceeded 5 minute limit\n")
@@ -142,10 +168,11 @@ def process(input_file, batch, output_prefix) -> bool | None:
     
     # Strip markdown code block formatting if present
     output = result.stdout.strip()
-    if output.startswith('```json\n'):
-        output = output[8:]
+    if output.startswith('```json'):
+        output = output[7:]
     if output.endswith('```'):
         output = output[:-3]
+    output = output.strip()
     
     # Parse the JSON output
     try:
