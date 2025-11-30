@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from enum import Enum, StrEnum, auto
 from pathlib import Path
 from textwrap import dedent
-from typing import Any
+from typing import Any, Self
 
 from PIL import Image
 
@@ -48,7 +48,7 @@ class ModelData:
 
 
 class ModelType(ModelData, Enum):
-    claude4 = "us.anthropic.claude-sonnet-4-20250514-v1:0", ProviderType.bedrock, 3932160  # 3.75 MB
+    claude4 = "us.anthropic.claude-sonnet-4-20250514-v1:0", ProviderType.bedrock, 5242880
     gemma = "gemma3:27b", ProviderType.ollama, None
     granite = "granite3.2-vision:2b", ProviderType.ollama, None
     llama = "llama3.2-vision:latest", ProviderType.ollama, None
@@ -56,7 +56,7 @@ class ModelType(ModelData, Enum):
     mistral = "mistral-small3.2:24b", ProviderType.ollama, None
 
     @classmethod
-    def default(cls) -> "ModelType":
+    def default(cls) -> Self:
         return ModelType.claude4
 
 @dataclass
