@@ -1,10 +1,11 @@
 #!/usr/bin/env -S uv run --script
 #
 # /// script
-# dependencies = ["boto3", "ollama", "pydantic"]
+# dependencies = ["boto3", "ollama", "pydantic", "Pillow"]
 # ///
 import argparse
 import base64
+import io
 import subprocess
 import json
 import sys
@@ -15,6 +16,8 @@ from enum import Enum, StrEnum, auto
 from pathlib import Path
 from textwrap import dedent
 from typing import Any
+
+from PIL import Image
 
 import boto3
 from ollama import Client as OllamaClient
@@ -36,6 +39,7 @@ class ModeType(StrEnum):
 class ModelData:
     key: str
     provider: ProviderType
+    max_image_bytes: int | None = None
 
 
 class ProviderType(StrEnum):
@@ -44,12 +48,12 @@ class ProviderType(StrEnum):
 
 
 class ModelType(ModelData, Enum):
-    claude4 = "us.anthropic.claude-sonnet-4-20250514-v1:0", ProviderType.bedrock
-    gemma = "gemma3:27b", ProviderType.ollama
-    granite = "granite3.2-vision:2b", ProviderType.ollama
-    llama = "llama3.2-vision:latest", ProviderType.ollama
-    llava = "llava:13b", ProviderType.ollama
-    mistral = "mistral-small3.2:24b", ProviderType.ollama
+    claude4 = "us.anthropic.claude-sonnet-4-20250514-v1:0", ProviderType.bedrock, 3932160  # 3.75 MB
+    gemma = "gemma3:27b", ProviderType.ollama, None
+    granite = "granite3.2-vision:2b", ProviderType.ollama, None
+    llama = "llama3.2-vision:latest", ProviderType.ollama, None
+    llava = "llava:13b", ProviderType.ollama, None
+    mistral = "mistral-small3.2:24b", ProviderType.ollama, None
 
     @classmethod
     def default(cls) -> ModelType:
@@ -79,6 +83,7 @@ class Data(BaseModel):
     response: dict[str, Any] | None = None
     orig_filename: str | None = None
     error: str | None = None
+    image_optimization: dict[str, Any] | None = None
 
 
 @dataclass
@@ -229,9 +234,246 @@ def get_bedrock_image_format(image: Path) -> str:
         format = "jpeg"
     return format
 
+
+def get_pil_format(path: Path) -> str:
+    """Convert file extension to PIL format string."""
+    format = path.suffix[1:].upper()
+    if format == "JPG":
+        format = "JPEG"
+    return format
+
+
+def binary_search_quality(original_path: Path, format: str, max_bytes: int, min_q: int = 1, max_q: int = 95) -> tuple[bytes | None, int | None]:
+    """Binary search on quality parameter, reloading original each time."""
+    best_bytes = None
+    best_quality = None
+    
+    while min_q <= max_q:
+        mid = (min_q + max_q) // 2
+        # CRITICAL: Load fresh from original file each iteration
+        img = Image.open(original_path)
+        buffer = io.BytesIO()
+        
+        # For formats that support quality parameter
+        try:
+            if format in ['JPEG', 'WEBP']:
+                img.save(buffer, format=format, quality=mid, optimize=True)
+            else:
+                img.save(buffer, format=format, optimize=True)
+        except Exception:
+            # If format doesn't support these options, skip
+            break
+            
+        size = buffer.tell()
+        
+        if size <= max_bytes:
+            best_bytes = buffer.getvalue()
+            best_quality = mid
+            min_q = mid + 1  # Try higher quality
+        else:
+            max_q = mid - 1  # Try lower quality
+    
+    return best_bytes, best_quality
+
+
+def binary_search_scale(original_path: Path, format: str, max_bytes: int, min_s: float = 0.1, max_s: float = 1.0) -> tuple[bytes | None, float | None]:
+    """Binary search on scale factor, reloading original each time."""
+    best_bytes = None
+    best_scale = None
+    
+    while max_s - min_s > 0.01:  # precision threshold
+        mid = (min_s + max_s) / 2
+        # CRITICAL: Load fresh from original file each iteration
+        img = Image.open(original_path)
+        new_size = (int(img.width * mid), int(img.height * mid))
+        
+        # Avoid degenerate cases
+        if new_size[0] < 1 or new_size[1] < 1:
+            max_s = mid
+            continue
+            
+        resized = img.resize(new_size, Image.Resampling.LANCZOS)
+        
+        buffer = io.BytesIO()
+        try:
+            if format in ['JPEG', 'WEBP']:
+                resized.save(buffer, format=format, quality=95, optimize=True)
+            else:
+                resized.save(buffer, format=format, optimize=True)
+        except Exception:
+            # If save fails, try smaller scale
+            max_s = mid
+            continue
+            
+        size = buffer.tell()
+        
+        if size <= max_bytes:
+            best_bytes = buffer.getvalue()
+            best_scale = mid
+            min_s = mid  # Try larger scale
+        else:
+            max_s = mid  # Try smaller scale
+    
+    return best_bytes, best_scale
+
+
+def optimize_image(image_path: Path, max_bytes: int) -> tuple[bytes, dict[str, Any]]:
+    """
+    Optimize image to fit within max_bytes using a multi-strategy approach.
+    
+    Returns: (optimized_bytes, metadata_dict)
+    
+    Strategies (in order):
+    1. Lossless optimization (same format, optimize flag)
+    2. WebP lossless conversion
+    3. Binary search on lossy compression (quality or scale)
+    """
+    original_size = image_path.stat().st_size
+    original_format = get_pil_format(image_path)
+    
+    # If already under limit, just return original
+    if original_size <= max_bytes:
+        return image_path.read_bytes(), {
+            "strategy": "none",
+            "original_size": original_size,
+            "final_size": original_size,
+            "format": original_format,
+            "original_format": original_format,
+        }
+    
+    print(f"Image {image_path.name} is {original_size} bytes, optimizing to fit {max_bytes} bytes...")
+    
+    # Strategy 1: Lossless optimization
+    try:
+        img = Image.open(image_path)
+        buffer = io.BytesIO()
+        img.save(buffer, format=original_format, optimize=True)
+        size = buffer.tell()
+        
+        if size <= max_bytes:
+            result_bytes = buffer.getvalue()
+            metadata = {
+                "strategy": "lossless",
+                "original_size": original_size,
+                "final_size": size,
+                "format": original_format,
+                "original_format": original_format,
+            }
+            print(f"  → Lossless optimization succeeded: {size} bytes")
+            return result_bytes, metadata
+    except Exception as e:
+        print(f"  → Lossless optimization failed: {e}")
+    
+    # Strategy 2: WebP lossless conversion
+    try:
+        img = Image.open(image_path)
+        buffer = io.BytesIO()
+        img.save(buffer, format='WEBP', lossless=True)
+        size = buffer.tell()
+        
+        if size <= max_bytes:
+            result_bytes = buffer.getvalue()
+            metadata = {
+                "strategy": "webp_lossless",
+                "original_size": original_size,
+                "final_size": size,
+                "format": "WEBP",
+                "original_format": original_format,
+            }
+            print(f"  → WebP lossless conversion succeeded: {size} bytes")
+            return result_bytes, metadata
+    except Exception as e:
+        print(f"  → WebP lossless conversion failed: {e}")
+    
+    # Strategy 3: Binary search on lossy compression
+    # Try quality-based compression first (for JPEG/WebP)
+    if original_format in ['JPEG', 'WEBP']:
+        best_bytes, best_quality = binary_search_quality(image_path, original_format, max_bytes)
+        if best_bytes:
+            metadata = {
+                "strategy": "lossy_quality",
+                "original_size": original_size,
+                "final_size": len(best_bytes),
+                "format": original_format,
+                "quality": best_quality,
+                "original_format": original_format,
+            }
+            print(f"  → Lossy quality compression succeeded: {len(best_bytes)} bytes (quality={best_quality})")
+            return best_bytes, metadata
+    
+    # Try WebP lossy as fallback
+    best_bytes, best_quality = binary_search_quality(image_path, 'WEBP', max_bytes)
+    if best_bytes:
+        metadata = {
+            "strategy": "lossy_quality",
+            "original_size": original_size,
+            "final_size": len(best_bytes),
+            "format": "WEBP",
+            "quality": best_quality,
+            "original_format": original_format,
+        }
+        print(f"  → WebP lossy compression succeeded: {len(best_bytes)} bytes (quality={best_quality})")
+        return best_bytes, metadata
+    
+    # Last resort: scale down the image
+    # Try original format first
+    best_bytes, best_scale = binary_search_scale(image_path, original_format, max_bytes)
+    if best_bytes:
+        metadata = {
+            "strategy": "lossy_scale",
+            "original_size": original_size,
+            "final_size": len(best_bytes),
+            "format": original_format,
+            "scale": best_scale,
+            "original_format": original_format,
+        }
+        print(f"  → Scale-based compression succeeded: {len(best_bytes)} bytes (scale={best_scale:.2f})")
+        return best_bytes, metadata
+    
+    # Try WebP with scaling
+    best_bytes, best_scale = binary_search_scale(image_path, 'WEBP', max_bytes)
+    if best_bytes:
+        metadata = {
+            "strategy": "lossy_scale",
+            "original_size": original_size,
+            "final_size": len(best_bytes),
+            "format": "WEBP",
+            "scale": best_scale,
+            "original_format": original_format,
+        }
+        print(f"  → WebP scale-based compression succeeded: {len(best_bytes)} bytes (scale={best_scale:.2f})")
+        return best_bytes, metadata
+    
+    # If all strategies fail, return original and let the API handle the error
+    print(f"  → All optimization strategies failed, using original image")
+    return image_path.read_bytes(), {
+        "strategy": "failed",
+        "original_size": original_size,
+        "final_size": original_size,
+        "format": original_format,
+        "original_format": original_format,
+        "error": "Could not optimize image to fit within size limit"
+    }
+
+
 def call_bedrock(prompt: str, image: Path, config: Config) -> Extraction | Exception:
     try:
-        payload = image.read_bytes()
+        # Check if we need to optimize the image
+        optimization_metadata = None
+        if config.model.max_image_bytes:
+            payload, optimization_metadata = optimize_image(image, config.model.max_image_bytes)
+            # Determine the format after optimization
+            image_format = optimization_metadata.get("format", get_pil_format(image)).lower()
+            if image_format == "jpeg":
+                image_format = "jpeg"
+            elif image_format == "webp":
+                image_format = "webp"
+            else:
+                image_format = get_bedrock_image_format(image)
+        else:
+            payload = image.read_bytes()
+            image_format = get_bedrock_image_format(image)
+            
         system = [
             dict(text=BEDROCK_SYSTEM.format(input_text="")),
             dict(cachePoint={"type": "default"})
@@ -242,11 +484,16 @@ def call_bedrock(prompt: str, image: Path, config: Config) -> Extraction | Excep
                 content=[dict(text=BEDROCK_USER.format()),
                          dict(text=RESULT_DATA_SCHEMA),
                          dict(cachePoint={"type": "default"}),
-                         dict(image=dict(format=get_bedrock_image_format(image),
+                         dict(image=dict(format=image_format,
                                          source=dict(bytes=payload)))]
             )
         ]
         response = config.client.converse(modelId=config.model.value.key, messages=messages)
+        
+        # Add optimization metadata to response if it exists
+        if optimization_metadata:
+            response["_image_optimization"] = optimization_metadata
+            
         result = Extraction(content=response["output"]["message"]["content"][0]["text"].strip(),
                             response=response)
         return result
@@ -257,13 +504,26 @@ def call_bedrock(prompt: str, image: Path, config: Config) -> Extraction | Excep
 
 def call_ollama(prompt: str, image: Path, config: Config) -> Extraction | Exception:
     try:
-        payload = base64.b64encode(image.read_bytes()).decode("UTF-8")
+        # Check if we need to optimize the image
+        optimization_metadata = None
+        if config.model.max_image_bytes:
+            image_bytes, optimization_metadata = optimize_image(image, config.model.max_image_bytes)
+        else:
+            image_bytes = image.read_bytes()
+            
+        payload = base64.b64encode(image_bytes).decode("UTF-8")
         messages = [
             dict(role="system", content=SYSTEM),
             dict(role="user", content=prompt, images=[payload])
         ]
         response = config.client.chat(model=config.model.value.key, messages=messages, format="json", stream=False)
-        result = Extraction(content=response.message.content.strip(), response=response.model_dump())
+        response_dict = response.model_dump()
+        
+        # Add optimization metadata to response if it exists
+        if optimization_metadata:
+            response_dict["_image_optimization"] = optimization_metadata
+            
+        result = Extraction(content=response.message.content.strip(), response=response_dict)
         return result
     except Exception as e:
         raise e
@@ -365,7 +625,8 @@ def process(input_file: Path, batch: int, output_prefix: str, config: Config) ->
                     stop=False,
                     input_file=input_file,
                     batch=batch,
-                    error=f"Error reading input text file: {e}"
+                    error=f"Error reading input text file: {e}",
+                    image_optimization=None
                 )
                 write_output(error_data, "", output_prefix, input_base, config)
             case ModeType.file:
@@ -390,7 +651,8 @@ def process(input_file: Path, batch: int, output_prefix: str, config: Config) ->
                     stop=False,
                     input_file=input_file,
                     batch=batch,
-                    error="TIMEOUT: Command exceeded 5 minute limit"
+                    error="TIMEOUT: Command exceeded 5 minute limit",
+                    image_optimization=None
                 )
                 write_output(error_data, "", output_prefix, input_base, config)
             case ModeType.file:
@@ -414,6 +676,11 @@ def process(input_file: Path, batch: int, output_prefix: str, config: Config) ->
         print(f"Filtered output:\n{output}", file=sys.stderr)
         match config.mode:
             case ModeType.json:
+                # Extract optimization metadata if present
+                image_opt = None
+                if result.response and isinstance(result.response, dict):
+                    image_opt = result.response.get("_image_optimization")
+                    
                 error_data = Data(
                     filename="",
                     text="",
@@ -421,7 +688,8 @@ def process(input_file: Path, batch: int, output_prefix: str, config: Config) ->
                     input_file=input_file,
                     batch=batch,
                     response=result.response,
-                    error=f"JSON parse error: {e}"
+                    error=f"JSON parse error: {e}",
+                    image_optimization=image_opt
                 )
                 write_output(error_data, str(result), output_prefix, input_base, config)
             case ModeType.file:
@@ -436,6 +704,11 @@ def process(input_file: Path, batch: int, output_prefix: str, config: Config) ->
         print(f"Returned data:\n{json_data}", file=sys.stderr)
         match config.mode:
             case ModeType.json:
+                # Extract optimization metadata if present
+                image_opt = None
+                if result.response and isinstance(result.response, dict):
+                    image_opt = result.response.get("_image_optimization")
+                    
                 error_data = Data(
                     filename=json_data.get("filename", ""),
                     text=json_data.get("text", ""),
@@ -443,13 +716,19 @@ def process(input_file: Path, batch: int, output_prefix: str, config: Config) ->
                     input_file=input_file,
                     batch=batch,
                     response=result.response,
-                    error="Missing required fields (text or filename) in extraction output"
+                    error="Missing required fields (text or filename) in extraction output",
+                    image_optimization=image_opt
                 )
                 write_output(error_data, str(result), output_prefix, input_base, config)
                 return None
             case ModeType.file:
                 sys.exit(1)
 
+    # Extract optimization metadata if present
+    image_optimization = None
+    if result.response and isinstance(result.response, dict):
+        image_optimization = result.response.get("_image_optimization")
+    
     data = Data(
         filename=json_data["filename"],
         text=json_data.get("text", ""),
@@ -457,6 +736,7 @@ def process(input_file: Path, batch: int, output_prefix: str, config: Config) ->
         input_file=input_file,
         batch=batch,
         response=result.response,
+        image_optimization=image_optimization,
     )
     
     write_output(data, result.content, output_prefix, input_base, config)
