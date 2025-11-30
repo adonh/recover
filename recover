@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 #
 # /// script
-# dependencies = ["ollama"]
+# dependencies = ["boto3", "ollama", "pydantic"]
 # ///
 import argparse
 import base64
@@ -10,36 +10,73 @@ import json
 import sys
 import os
 import re
-from dataclasses import asdict, dataclass
-from enum import StrEnum, auto
+from dataclasses import dataclass
+from enum import Enum, StrEnum, auto
 from pathlib import Path
 from textwrap import dedent
 from typing import Any
 
-from ollama import ChatResponse, Client, chat
+import boto3
+from ollama import Client as OllamaClient
+from pydantic import BaseModel
 
 # ./recover ~/prv/reconstruction/0 0
 #uv tool run --python=3.12 docling --verbose --from image --to text --output . *.jpg
 
 
-class Mode(StrEnum):
-    JSON = auto()
-    FILE = auto()
+type BedrockClient = Any
 
+
+class ModeType(StrEnum):
+    json = auto()
+    file = auto()
+
+
+@dataclass
+class ModelData:
+    key: str
+    provider: ProviderType
+
+
+class ProviderType(StrEnum):
+    bedrock = auto()
+    ollama = auto()
+
+
+class ModelType(ModelData, Enum):
+    claude4 = "us.anthropic.claude-sonnet-4-20250514-v1:0", ProviderType.bedrock
+    gemma = "gemma3:27b", ProviderType.ollama
+    granite = "granite3.2-vision:2b", ProviderType.ollama
+    llama = "llama3.2-vision:latest", ProviderType.ollama
+    llava = "llava:13b", ProviderType.ollama
+    mistral = "mistral-small3.2:24b", ProviderType.ollama
+
+    @classmethod
+    def default(cls) -> ModelType:
+        return ModelType.claude4
 
 @dataclass
 class Config:
-    mode: Mode
-    model: str
+    mode: ModeType
+    model: ModelType
+    client: OllamaClient | BedrockClient
 
 
-@dataclass
-class Data:
+class ResultData(BaseModel):
+    filename: str
+    text: str
+    stop: bool = False
+
+RESULT_DATA_SCHEMA = json.dumps(ResultData.model_json_schema())
+
+
+class Data(BaseModel):
     filename: str
     text: str
     stop: bool
     input_file: Path
     batch: int
+    response: dict[str, Any] | None = None
     orig_filename: str | None = None
     error: str | None = None
 
@@ -47,20 +84,13 @@ class Data:
 @dataclass
 class Extraction:
     content: str
-    payload: Any
+    response: dict[str, Any] | Any | None
 
 
 def trim(text: str) -> str:
     return dedent(text).strip()
 
 #f'You are an expert OCR tool that can extract text from screenshot images of an emacs editor on MacOS. Extract all the text verbatim without adding any summaries, top-to-bottom, from this image of a fragment text. Ignore the colors or underlined text. Treat all text as monochrome. Make sure that the extracted text is indeed in the image. Do not output text that is not in the image. Do not make up any text or code as the output. Preserve the formatting by using markdown format. Note that the bottom of the image has a bar with the filename of the file that is being displayed plus metadata. For example, it will say something like "__init__.py (Python)    49:643:123:3%". Do not include the status bar text. If you think the last part of the text is from the status bar, make sure to omit it. Output the result as a json, with the text in field called "text" and the filename in field called "filename". Make sure the "text" output field is formatted as markdown to preserve the formatting in the image text. However, omit the markdown triple back-tick guard in the output. I do not need that to understand you. Do NOT suggest any sample output. If you cannot extract any text from the image, just return an empty value for "text" field in the json and nothing else. Separately, if the image looks like a screenshot of a filesystem directory listing from "ls -la", add a bool field "stop": true to the json.{input_text}\n\n{input_file}'
-
-GEMMA = "gemma3:27b"
-GRANITE = "ibm/granite3.3-vision:2b"  # crashes
-GRANITE = "granite3.2-vision:2b"  # hallucinates
-LLAMA = "llama3.2-vision:latest"  # BAD!
-LLAVA = "llava:13b"  # NO GOOD
-MISTRAL = "mistral-small3.2:24b"  # pretty good
 
 SYSTEM = "OCR tool. Transcribe text from images to JSON."
 
@@ -74,8 +104,6 @@ PROMPT = trim("""
     {input_text}
 """
 )
-
-client = Client(host='http://localhost:11434', timeout=300)
 
 
 def get_prompt(template: str, subst: dict[str, Any] | None = None) -> str:
@@ -96,16 +124,146 @@ def get_input_text(input_file: Path) -> str:
     input_text = input_text and f" I tried to read the image myself and this is the text fragments I could make out. Note that the last part of the text is probably the status bar text instead of the actual text in the image. Only use the text fragments if you are having trouble understanding the image tex. Do not take my reading of the file too seriously. Just keep that in the back of your mind. More importantly, my reading of the fragments contains NO formatting. It is just the raw words at best. So just use the text fragments as hints to help you extract the text more accurately. Do not use the text fragments for any formatting decisions. Do not put much more weight into the values otherwise. Here are the fragments:\n```{input_text}\n```"
     return input_text
 
+BEDROCK_SYSTEM = "OCR tool. Transcribe text from images to JSON."
 
-def get_extracted_text(prompt: str, image: Path, config: Config) -> Extraction | Exception:
+BEDROCK_SYSTEM = trim(
+    """
+    ## Role & Task
+
+    You are a precise OCR extraction system specialized in reading Emacs editor screenshots from a MacOS system. Your task is to extract text exactly as it appears in the image: no interpretation, no completion, no generation.
+
+    ## Critical Rules
+
+    1. **VERBATIM ONLY**: Extract text exactly as shown. Never infer, complete, or generate text that is not visible.
+    2. **NO HALLUCINATION**: If text is unclear or partially visible, mark it with `[illegible]` rather than guessing.
+    3. **IGNORE STYLING**: Treat all text as plain monochrome. Disregard colors, underlines, bold, or syntax highlighting.
+    4. **TOP-TO-BOTTOM**: Read in natural reading order, preserving line breaks and indentation.
+
+    ## What to Exclude
+
+    - **Status bar**: The bottom bar showing filename and metadata (e.g., `__init__.py (Python)    49:643:123:3%`). Do NOT include this text in the `text` field.
+    - **Window chrome**: Title bars, scroll bars, line numbers in the gutter (if present).
+    - **Fringe indicators**: Git diff markers, fold indicators on the left edge.
+
+    ## Output Format
+
+    Return a JSON object (without the markdown wrapper) with these fields:
+
+    ```
+    {{
+      "filename": <<extracted from status bar as best you can, or a unique alphanumeric value to use>>,
+      "text": <<extracted content as markdown-formatted string>>,
+      "stop": <<boolean, true ONLY if image shows a filesystem directory listing like 'ls -la'>>
+    }}
+    ```
+
+    **Formatting rules for `text` field:**
+    - Preserve indentation using spaces
+    - Preserve blank lines
+    - Use markdown code formatting where appropriate for code snippets
+    - If no text can be extracted, return `"text": ""`
+
+    ## Examples How to Process
+
+    **Example showing how TO extract:**
+    If Input image is:
+    ```
+    def hello():
+        print("world")
+    ```
+    Output:
+    ```
+    {{"filename": <<the actual filename>>, "text": "def hello():\\n    print("world")\\n"}}
+    ```
+
+    **Example showing how to deal with status bar (DO NOT include status bar value in `text`):**
+    If Input image is:
+    ```
+    from __future__ import annotations
+
+    def main():
+        print("hello")
+
+
+    • __init__.py (Python)  49:643:123:Top
+    ```
+    Output:
+    ```
+    {{"filename": "__init__.py", "text": "from __future__ import annotations\\n\\n    def main():\\n        print("hello")\\n\\n"}}
+    ```
+
+    **Example of what NOT to do:**
+    - ❌ NO adding imports the code "probably needs"
+    - ❌ NO completing a function that appears cut off
+    - ❌ NO fixing apparent typos or syntax errors
+    - ❌ NO adding explanatory comments
+    - ❌ NO adding markdown backtick marker to the entire text itself, "text": "```json\\n<<the extracted text>>\\n```"
+    - ❌ NO returning one of the examples; try your best
+
+    ## Edge Cases
+
+    - **Partial text at edges**: Include only fully visible characters
+    - **Empty/blank image**: Return `{{"filename": <<the actual filename>>, "text": "", "stop": true}}`
+    - **Directory listing screenshot**: If the image shows output from `ls -la` or similar filesystem listing, output the text and also set `"stop": true`
+    - **Multiple buffers/splits**: Extract everything from the entire image
+
+    {input_text}
+    """
+)
+
+
+BEDROCK_USER = trim(
+    """
+	What text is in this screenshot image of an Emacs editor's session?
+    Transcribe exactly what you see in text.
+    Do not provide any explanations. Just return the text in the Emacs screenshot.
+    Do not invent text. Include all text from all areas of the screen.
+    Ignore any status bar at the very bottom of the screen.
+    If status bar shows a filename, use it, otherwise use "unknown".
+    """
+)
+
+def get_bedrock_image_format(image: Path) -> str:
+    format = image.suffix[1:]
+    if format == "jpg":
+        format = "jpeg"
+    return format
+
+def call_bedrock(prompt: str, image: Path, config: Config) -> Extraction | Exception:
+    try:
+        payload = image.read_bytes()
+        system = [
+            dict(text=BEDROCK_SYSTEM.format(input_text="")),
+            dict(cachePoint={"type": "default"})
+        ]
+        messages = [
+            dict(
+                role="user",
+                content=[dict(text=BEDROCK_USER.format()),
+                         dict(text=RESULT_DATA_SCHEMA),
+                         dict(cachePoint={"type": "default"}),
+                         dict(image=dict(format=get_bedrock_image_format(image),
+                                         source=dict(bytes=payload)))]
+            )
+        ]
+        response = config.client.converse(modelId=config.model.value.key, messages=messages)
+        result = Extraction(content=response["output"]["message"]["content"][0]["text"].strip(),
+                            response=response)
+        return result
+    except Exception as e:
+        print(f"Exception Bedrock: {e}")
+        raise e
+
+
+def call_ollama(prompt: str, image: Path, config: Config) -> Extraction | Exception:
     try:
         payload = base64.b64encode(image.read_bytes()).decode("UTF-8")
         messages = [
             dict(role="system", content=SYSTEM),
             dict(role="user", content=prompt, images=[payload])
         ]
-        response = client.chat(model=config.model, messages=messages, format="json", stream=False)
-        result = Extraction(content=response.message.content.strip(), payload=response)
+        response = config.client.chat(model=config.model.value.key, messages=messages, format="json", stream=False)
+        result = Extraction(content=response.message.content.strip(), response=response.model_dump())
         return result
     except Exception as e:
         raise e
@@ -116,64 +274,82 @@ def get_extracted_text(prompt: str, image: Path, config: Config) -> Extraction |
     #         text=True,
     #         timeout=300,
     #     )
-    #     result = Extraction(content=response.stdout.strip(), payload=response)
+    #     result = Extraction(content=response.stdout.strip(), response=response.__dict__)
     #     return result
     # except subprocess.TimeoutExpired as e:
     #     return e
 
 
-def write_output(data: Data, result: str, output_prefix: str, input_base: str, config: Config) -> None:
+def get_extracted_text(prompt: str, image: Path, config: Config) -> Extraction | Exception:
+    match config.model.provider:
+        case ProviderType.bedrock:
+            return call_bedrock(prompt, image, config)
+        case ProviderType.ollama:
+            return call_ollama(prompt, image, config)
+
+
+def write_file(data: Data, result: str, output_prefix: str, input_base: str, config: Config) -> None:
+    text = data.text
+    filename = data.filename
+    batch = data.batch
+
+    output_dir = Path("./output") / f"{output_prefix}{batch:05d}"
+    
+    data.orig_filename = filename
+    data.filename = filename = re.sub(r'\([^)]*\)', '', filename).strip()
+    
+    output_target = output_dir / filename
+    try:
+        with output_target.open("a") as f:
+            f.write(text)
+    except Exception as e:
+        print(f"Error writing text: {e}", file=sys.stderr)
+        print(f"Raw output:\n{result}", file=sys.stderr)
+        print(f"Filename:\n{filename}", file=sys.stderr)
+        err_file = output_dir / f"{input_base}.err"
+        err_file.write_text(str(result))
+        print(f"Raw output written to: {err_file}", file=sys.stderr)
+        return None
+        
+    # Write a 0-byte marker file
+    marker_file = output_dir / f"{filename}--{input_base}"
+    marker_file.touch()
+    
+    print(f"Appended to {filename}:\n---\n{text}\n---\n\n")
+    
+
+def write_json(data: Data, result: str, output_prefix: str, input_base: str, config: Config) -> None:
+    input_file = data.input_file
     text = data.text
     filename = data.filename
     batch = data.batch
     
-    if config.mode == Mode.JSON:
-        # JSON mode: write .json file alongside the input image
-        json_file = data.input_file.with_suffix('.json')
+    json_file = input_file.with_name(f"{input_file.name}--{config.model.name}.json")
+    try:
+        json_data = data.model_dump_json(indent=2)
+        json_file.write_text(json_data)
+        print(f"Wrote JSON output to {json_file}:\n---\n{data.text}\n---\n\n")
+    except Exception as e:
+        print(f"Error writing JSON: {e}", file=sys.stderr)
+        # Even on error, try to write what we have with error info
         try:
-            json_file.write_text(json.dumps(asdict(data), indent=2, default=str))
-            print(f"Wrote JSON output to {json_file}")
-        except Exception as e:
-            print(f"Error writing JSON: {e}", file=sys.stderr)
-            # Even on error, try to write what we have with error info
-            try:
-                data.error = str(e)
-                json_file.write_text(json.dumps(asdict(data), indent=2, default=str))
-                print(f"Wrote JSON with error info to {json_file}", file=sys.stderr)
-            except Exception as e2:
-                print(f"Failed to write error JSON: {e2}", file=sys.stderr)
-    else:
-        # FILE mode: original behavior
-        output_dir = Path("./output") / f"{output_prefix}{batch:05d}"
-        
-        # Sanitize filename: strip parentheses and their contents, then trim whitespace
-        data.orig_filename = filename
-        data.filename = filename = re.sub(r'\([^)]*\)', '', filename).strip()
-        
-        # Append text to the file
-        output_target = output_dir / filename
-        try:
-            with output_target.open("a") as f:
-                f.write(text)
-        except Exception as e:
-            print(f"Error writing text: {e}", file=sys.stderr)
-            print(f"Raw output:\n{result}", file=sys.stderr)
-            print(f"Filename:\n{filename}", file=sys.stderr)
-            err_file = output_dir / (input_base.with_suffix(input_base.suffix + ".err"))
-            err_file.write_text(str(result))
-            print(f"Raw output written to: {err_file}", file=sys.stderr)
-            return None
-            
-        # Write a 0-byte marker file
-        marker_file = output_dir / f"{filename}--{input_base}"
-        marker_file.touch()
-        
-        print(f"Appended to {filename}:\n---\n{text}\n---\n\n")
+            data.error = str(e)
+            json_file.write_text(data.model_dump_json(indent=2))
+            print(f"Wrote JSON with error info to {json_file}", file=sys.stderr)
+        except Exception as e2:
+            print(f"Failed to write error JSON: {e2}", file=sys.stderr)
 
+    
+def write_output(data: Data, result: str, output_prefix: str, input_base: str, config: Config) -> None:
+    match config.mode:
+        case ModeType.file:
+            return write_file(data, result, output_prefix, input_base, config)
+        case ModeType.json:
+            return write_json(data, result, output_prefix, input_base, config)
+        
 def process(input_file: Path, batch: int, output_prefix: str, config: Config) -> bool | None:
-    # Run shell command that outputs JSON
     print(f"= Processing {input_file} (batch {batch})\n")
-    input_base = input_file.name
+    input_base = Path(input_file.name)
     output_dir = Path("./output") / f"{output_prefix}{batch:05d}"
     output_dir.mkdir(parents=True, exist_ok=True)
     err_file = output_dir / input_base.with_suffix(input_base.suffix + ".err")
@@ -181,20 +357,20 @@ def process(input_file: Path, batch: int, output_prefix: str, config: Config) ->
     input_text = get_input_text(input_file)
     if isinstance(input_text, Exception):
         e = input_text
-        if config.mode == Mode.JSON:
-            # Write error to JSON file
-            error_data = Data(
-                filename="",
-                text="",
-                stop=False,
-                input_file=input_file,
-                batch=batch,
-                error=f"Error reading input text file: {e}"
-            )
-            write_output(error_data, "", output_prefix, input_base, config)
-        else:
-            err_file.write_text(f"Error trying to read input text file: {e}\n")
-            print(f"Input text file read error {e} written to: {err_file}", file=sys.stderr)
+        match config.mode:
+            case ModeType.json:
+                error_data = Data(
+                    filename="",
+                    text="",
+                    stop=False,
+                    input_file=input_file,
+                    batch=batch,
+                    error=f"Error reading input text file: {e}"
+                )
+                write_output(error_data, "", output_prefix, input_base, config)
+            case ModeType.file:
+                err_file.write_text(f"Error trying to read input text file: {e}\n")
+                print(f"Input text file read error {e} written to: {err_file}", file=sys.stderr)
         return None
 
     if isinstance(input_text, str):
@@ -206,20 +382,20 @@ def process(input_file: Path, batch: int, output_prefix: str, config: Config) ->
     result = get_extracted_text(prompt=prompt, image=input_file, config=config)
     if isinstance(result, subprocess.TimeoutExpired):
         print(f"Error: Command timed out after 5 minutes", file=sys.stderr)
-        if config.mode == Mode.JSON:
-            # Write timeout error to JSON file
-            error_data = Data(
-                filename="",
-                text="",
-                stop=False,
-                input_file=input_file,
-                batch=batch,
-                error="TIMEOUT: Command exceeded 5 minute limit"
-            )
-            write_output(error_data, "", output_prefix, input_base, config)
-        else:
-            err_file.write_text("TIMEOUT: Command exceeded 5 minute limit\n")
-            print(f"Timeout message written to: {err_file}", file=sys.stderr)
+        match config.mode:
+            case ModeType.json:
+                error_data = Data(
+                    filename="",
+                    text="",
+                    stop=False,
+                    input_file=input_file,
+                    batch=batch,
+                    error="TIMEOUT: Command exceeded 5 minute limit"
+                )
+                write_output(error_data, "", output_prefix, input_base, config)
+            case ModeType.file:
+                err_file.write_text("TIMEOUT: Command exceeded 5 minute limit\n")
+                print(f"Timeout message written to: {err_file}", file=sys.stderr)
         return None
 
     # Strip markdown code block formatting if present
@@ -230,58 +406,57 @@ def process(input_file: Path, batch: int, output_prefix: str, config: Config) ->
         output = output[:-3]
     output = output.strip()
     
-    # Parse the JSON output
     try:
         json_data = json.loads(output)
     except json.JSONDecodeError as e:
         print(f"Error parsing JSON: {e}", file=sys.stderr)
         print(f"Raw output:\n{result}", file=sys.stderr)
         print(f"Filtered output:\n{output}", file=sys.stderr)
-        if config.mode == Mode.JSON:
-            # Write parse error to JSON file
-            error_data = Data(
-                filename="",
-                text="",
-                stop=False,
-                input_file=input_file,
-                batch=batch,
-                error=f"JSON parse error: {e}"
-            )
-            write_output(error_data, str(result), output_prefix, input_base, config)
-        else:
-            err_file.write_text(str(result))
-            print(f"Raw output written to: {err_file}", file=sys.stderr)
+        match config.mode:
+            case ModeType.json:
+                error_data = Data(
+                    filename="",
+                    text="",
+                    stop=False,
+                    input_file=input_file,
+                    batch=batch,
+                    response=result.response,
+                    error=f"JSON parse error: {e}"
+                )
+                write_output(error_data, str(result), output_prefix, input_base, config)
+            case ModeType.file:
+                err_file.write_text(str(result))
+                print(f"Raw output written to: {err_file}", file=sys.stderr)
         return None
-    
-    # Extract text and filename
     
     if "text" not in json_data or json_data.get("filename", None) is None:
         print(f"Error: Missing required fields in JSON output", file=sys.stderr)
         print(f"Raw output:\n{result}", file=sys.stderr)
         print(f"Filtered output:\n{output}", file=sys.stderr)
         print(f"Returned data:\n{json_data}", file=sys.stderr)
-        if config.mode == Mode.JSON:
-            # Write validation error to JSON file
-            error_data = Data(
-                filename=json_data.get("filename", ""),
-                text=json_data.get("text", ""),
-                stop=json_data.get("stop", False),
-                input_file=input_file,
-                batch=batch,
-                error="Missing required fields (text or filename) in extraction output"
-            )
-            write_output(error_data, str(result), output_prefix, input_base, config)
-            return None
-        else:
-            sys.exit(1)
+        match config.mode:
+            case ModeType.json:
+                error_data = Data(
+                    filename=json_data.get("filename", ""),
+                    text=json_data.get("text", ""),
+                    stop=json_data.get("stop", False),
+                    input_file=input_file,
+                    batch=batch,
+                    response=result.response,
+                    error="Missing required fields (text or filename) in extraction output"
+                )
+                write_output(error_data, str(result), output_prefix, input_base, config)
+                return None
+            case ModeType.file:
+                sys.exit(1)
 
-    # Create Data instance
     data = Data(
         filename=json_data["filename"],
         text=json_data.get("text", ""),
         stop=json_data.get("stop", False),
         input_file=input_file,
-        batch=batch
+        batch=batch,
+        response=result.response,
     )
     
     write_output(data, result.content, output_prefix, input_base, config)
@@ -293,15 +468,12 @@ def process(input_file: Path, batch: int, output_prefix: str, config: Config) ->
     return False
 
 
-def main(input_path: Path, output_prefix: str, config: Config):
+def go(input_path: Path, output_prefix: str, config: Config):
     batch = 0
     
-    # Check if input is a single file or a directory
     if input_path.is_file():
-        # Process single file
         process(input_path, batch, output_prefix, config)
     elif input_path.is_dir():
-        # Get all files in directory, sorted by filename
         files = sorted(input_path.iterdir(), key=lambda p: p.name)
         for filepath in files:
             if filepath.suffix.lower() in [".txt", ".zip"]:
@@ -315,29 +487,53 @@ def main(input_path: Path, output_prefix: str, config: Config):
         sys.exit(1)
 
 
-if __name__ == "__main__":
+def create_client(mode: ModeType, model: ModelType) -> OllamaClient | BedrockClient:
+    match model.provider:
+        case ProviderType.bedrock:
+            client = boto3.client("bedrock-runtime", region_name="us-east-1")
+            return client
+        case ProviderType.ollama:
+            client = OllamaClient(host='http://localhost:11434', timeout=300)
+            return client   
+
+
+def create_config(args: argparse.Namespace) -> Config:
+    mode = ModeType(args.output)
+    model = ModelType[args.model]
+    client = create_client(mode, model)
+    return Config(mode=mode, model=model, client=client)
+
+
+def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="OCR tool to extract text from images")
     parser.add_argument("input_path", help="Input file or directory containing images")
     parser.add_argument("output_prefix", help="Output prefix for organizing results")
     parser.add_argument(
         "-m", "--model",
-        choices=["gemma3:27b", "granite3.2-vision:2b", "llama3.2-vision:latest", "llava:13b", "mistral-small3.2:24b"],
-        default="mistral-small3.2:24b",
-        help="Model to use for text extraction (default: mistral-small3.2:24b)"
+        choices=[m.name for m in ModelType],
+        default=ModelType.default().name,
+        help=f"Model to use for text extraction (default: {ModelType.default().name})"
     )
     parser.add_argument(
         "-o", "--output",
-        choices=["json", "file"],
-        default="file",
+        choices=[m.name for m in ModeType],
+        default=ModeType.json.name,
         help="Output mode: 'file' creates organized directories, 'json' creates parallel .json files (default: file)"
     )
     
     args = parser.parse_args()
-    
-    mode = Mode.JSON if args.output == "json" else Mode.FILE
-    config = Config(mode=mode, model=args.model)
-    main(Path(args.input_path).expanduser(), args.output_prefix, config)
+    return args
+
+
+def main():
+    args = parse_args()
+    config = create_config(args)
+    go(Path(args.input_path).expanduser(), args.output_prefix, config)
     sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()
 
 
 #for f in ~/prv/reconstruction/PXL_20251125_022724846.jpg
