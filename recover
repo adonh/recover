@@ -460,8 +460,8 @@ def call_bedrock(prompt: str, image: Path, config: Config) -> Extraction | Excep
     try:
         # Check if we need to optimize the image
         optimization_metadata = None
-        if config.model.max_image_bytes:
-            payload, optimization_metadata = optimize_image(image, config.model.max_image_bytes)
+        if config.model.value.max_image_bytes:
+            payload, optimization_metadata = optimize_image(image, config.model.value.max_image_bytes)
             # Determine the format after optimization
             image_format = optimization_metadata.get("format", get_pil_format(image)).lower()
             if image_format == "jpeg":
@@ -508,8 +508,8 @@ def call_ollama(prompt: str, image: Path, config: Config) -> Extraction | Except
     try:
         # Check if we need to optimize the image
         optimization_metadata = None
-        if config.model.max_image_bytes:
-            image_bytes, optimization_metadata = optimize_image(image, config.model.max_image_bytes)
+        if config.model.value.max_image_bytes:
+            image_bytes, optimization_metadata = optimize_image(image, config.model.value.max_image_bytes)
         else:
             image_bytes = image.read_bytes()
             
@@ -543,7 +543,7 @@ def call_ollama(prompt: str, image: Path, config: Config) -> Extraction | Except
 
 
 def get_extracted_text(prompt: str, image: Path, config: Config) -> Extraction | Exception:
-    match config.model.provider:
+    match config.model.value.provider:
         case ProviderType.bedrock:
             return call_bedrock(prompt, image, config)
         case ProviderType.ollama:
@@ -770,7 +770,7 @@ def go(input_path: Path, output_prefix: str, config: Config):
 
 
 def create_client(mode: ModeType, model: ModelType) -> OllamaClient | BedrockClient:
-    match model.provider:
+    match model.value.provider:
         case ProviderType.bedrock:
             client = boto3.client("bedrock-runtime", region_name="us-east-1")
             return client
