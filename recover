@@ -44,8 +44,8 @@ class ProviderData:
 
 
 class ProviderType(ProviderData, Enum):
-    bedrock = auto(), set(["jpeg", "png", "gif", "webp"])
-    ollama = auto(), None
+    bedrock = "bedrock", set(["jpeg", "png", "gif", "webp"])
+    ollama = "ollama", None
 
 
 @dataclass
@@ -84,7 +84,10 @@ class Data(BaseModel):
     text: str
     stop: bool
     input_file: Path
+    output_prefix: str
     batch: int
+    model_id: str
+    provider: str
     response: dict[str, Any] | None = None
     orig_filename: str | None = None
     error: str | None = None
@@ -99,7 +102,8 @@ class Extraction:
 
 @dataclass
 class InputData:
-    image_file: Path
+    input_file: Path
+    input_base: Path
 
     original_size: int
     original_bytes: bytes
@@ -116,6 +120,15 @@ class InputData:
     image_scale: float | None = None
 
 
+@dataclass
+class Request:
+    input_data: InputData
+    fewshot_data: list[dict[str, Any]]
+    output_prefix: str
+    batch: int
+    config: Config
+
+
 RESULT_DATA_SCHEMA = json.dumps(ResultData.model_json_schema())
 
 
@@ -124,9 +137,10 @@ def trim(text: str) -> str:
 
 #f'You are an expert OCR tool that can extract text from screenshot images of an emacs editor on MacOS. Extract all the text verbatim without adding any summaries, top-to-bottom, from this image of a fragment text. Ignore the colors or underlined text. Treat all text as monochrome. Make sure that the extracted text is indeed in the image. Do not output text that is not in the image. Do not make up any text or code as the output. Preserve the formatting by using markdown format. Note that the bottom of the image has a bar with the filename of the file that is being displayed plus metadata. For example, it will say something like "__init__.py (Python)    49:643:123:3%". Do not include the status bar text. If you think the last part of the text is from the status bar, make sure to omit it. Output the result as a json, with the text in field called "text" and the filename in field called "filename". Make sure the "text" output field is formatted as markdown to preserve the formatting in the image text. However, omit the markdown triple back-tick guard in the output. I do not need that to understand you. Do NOT suggest any sample output. If you cannot extract any text from the image, just return an empty value for "text" field in the json and nothing else. Separately, if the image looks like a screenshot of a filesystem directory listing from "ls -la" (a hint is if there "Dired" in the footer), add a bool field "stop": true to the json.{input_text}\n\n{input_file}'
 
-SYSTEM = "OCR tool. Transcribe text from images to JSON."
+OLLAMA_SYSTEM = "OCR tool. Transcribe text from images to JSON."
 
-PROMPT = trim("""
+PROMPT = trim(
+    '''
     What text is in this image? Transcribe exactly what you see. Keep formatting with markdown.
     Do not invent text. Include all text from all areas of the screen.
     Ignore any status bar at the very bottom of the screen.
@@ -134,12 +148,13 @@ PROMPT = trim("""
     Return `"stop": true` if the image looks like a unix `ls -la` directory listing.
     Return: {{"filename":"...","text":"...","stop":...}}
     {input_text}
-"""
+    '''
 )
 
 
-def get_prompt(template: str, input_data: InputData, config: Config) -> str:
-    subst = dict(input_text=input_data.image_text, input_file=input_data.image_file)
+def get_prompt(template: str, request: Request) -> str:
+    input_data = request.input_data
+    subst = dict(input_text=input_data.image_text, input_file=input_data.input_file)
     return template.format(**subst)
 
 def get_input_text_core(input_file: Path) -> str | Exception:
@@ -160,7 +175,7 @@ def get_input_text(input_file: Path) -> str:
 BEDROCK_SYSTEM = "OCR tool. Transcribe text from images to JSON."
 
 BEDROCK_SYSTEM = trim(
-    """
+    '''
     ## Role & Task
 
     You are a precise OCR extraction system specialized in reading Emacs editor screenshots from a MacOS system. Your task is to extract text exactly as it appears in the image: no interpretation, no completion, no generation.
@@ -241,7 +256,7 @@ BEDROCK_SYSTEM = trim(
     - **Multiple buffers/splits**: Extract everything from the entire image
 
     {input_text}
-    """
+    '''
 )
 
 
@@ -355,7 +370,7 @@ def optimize_image_core(input_data: InputData, config: Config) -> InputData:
         print("no optimization necessary")
         return input_data
     
-    print(f"Image {input_data.image_file.name} is encoded {input_data.base64_size} bytes, optimizing to fit {target_size} bytes...")
+    print(f"Image {input_data.input_file.name} is encoded {input_data.base64_size} bytes, optimizing to fit {target_size} bytes...")
     
     # Strategy 1: Lossless optimization
     try:
@@ -510,7 +525,8 @@ def get_input_data(image: Path, config: Config) -> InputData | None:
         return None
     original_bytes = image.read_bytes()
     base64_bytes = base64.b64encode(original_bytes)
-    input_data = InputData(image_file=image,
+    input_data = InputData(input_file=image,
+                           input_base=Path(image.name),
                            original_size=len(original_bytes),
                            original_bytes=original_bytes,
                            original_format=image_format,
@@ -521,30 +537,199 @@ def get_input_data(image: Path, config: Config) -> InputData | None:
                            image_format=image_format)                           
     return input_data
 
+def get_system_prompt_bedrock(request: Request) -> list[dict[str,str]]:
+    input_data = request.input_data
+    config = request.config
+    subst = dict(input_text="")
+    return [dict(text=BEDROCK_SYSTEM.format(**subst))]
 
-def call_bedrock(prompt: str, input_data: InputData, config: Config) -> Extraction | Exception:
-    try:
-        system = [
-            dict(text=BEDROCK_SYSTEM.format(input_text="")),
-            #dict(cachePoint={"type": "default"})
-        ]
-        messages = [
+
+BEDROCK_FEWSHOT_PATH = Path("/Users/adonhwang/prv/recovery/01")
+
+
+@dataclass
+class BedrockFewshot:
+    image_format: str
+    image_path: Path
+    text: str
+
+BEDROCK_FEWSHOT_1 = BedrockFewshot(
+    image_format="jpeg",
+    image_path=BEDROCK_FEWSHOT_PATH / "PXL_20251125_022903620.jpg",
+    text='''{"filename": "","text":"''' + trim(
+        '''
+        ne/a2aregistry/agent_registry: (132 GiB available)
+        ff  133 Aug  2 11:18 __init__.py
+        ff    0 Jul 31 12:18 __init__.py~
+        ff  192 Aug  6 11:57 __pycache__
+        ff  512 Aug  7 16:24 .
+        ff 1088 Sep  8 12:51 ..
+        ff 9012 Jul 31 12:04 agent_card.py~
+        ff 3663 Aug  7 16:24 agent_manifest.py
+        ff 5014 Aug  6 10:50 agent_manifest.py~
+        ff 1691 Aug  5 17:05 agent_registry.py
+        ff 1345 Aug  4 15:22 agent_registry.py~
+        ff  753 Jul 31 12:17 ai_agent_registry.py~
+        ff  433 Aug  4 12:41 api_main.py~
+        ff  288 Aug  4 15:14 common
+        ff  736 Aug  8 01:56 registry
+        ff  256 Aug  5 16:43 registry_api
+        ff  224 Aug  4 14:05 registry_mcp
+        '''
+    ) + '''"}'''
+)
+
+BEDROCK_FEWSHOT_2 = BedrockFewshot(
+    image_format="jpeg",
+    image_path=BEDROCK_FEWSHOT_PATH / "PXL_20251125_023058843.jpg",
+    text='''{"filename": "agent_registry.py", "text""''' + trim(
+        '''
+        from abc import ABC, abstractmethod
+        from collections.abc import AsyncIterator
+
+        from agent_registry import SuccessFailure
+        from agent_registry.agent_manifest import AgentManifest, AgentManifestField
+
+        # from airegistry.common.agent_manifest import AiAgentManifest
+
+
+        class AiAgentRegistry(ABC):
+            """Main registry class that provides the core API for agent discovery and management."""
+
+            @abstractmethod
+            async def register(self, manifest: AiAgentManifest) -> SuccessFailure:
+                """Register a new or existing agent into the registry."""
+
+            @abstractmethod
+            async def deregister(self, name: str) -> SuccessFailure:
+                """The agent says goodbye."""
+
+            @abstractmethod
+            async def get_by_name(self, name: str) -> AiAgentManifest | None:
+                """Retrieve an agent by its name (convenience method)."""
+
+            @abstractmethod
+            async def get_by_value(
+                self, value: str, fields: AgentManifestField | set[AgentManifestField] | None = None
+            ) -> AsyncIterator[AiAgentManifest]:
+                """Retrieve an agent by one of its manifest attributes\' values."""
+
+            @abstractmethod
+            async def get_by_keywords(
+                self, keywords: str, fields: AgentManifestField | set[AgentManifestField] | None = None
+            ) -> AsyncIterator[AiAgentManifest]:
+                """Retrieve an agent by one of its manifest attribute keywords."""
+
+            @abstractmethod
+            async def get_by_match(
+        '''
+    ) + '''"}'''
+)
+
+
+BEDROCK_FEWSHOT_3 = BedrockFewshot(
+    image_format="jpeg",
+    image_path=BEDROCK_FEWSHOT_PATH / "PXL_20251125_023548802.MP.jpg",
+    text='''{"filename": "","text":"''' + trim(
+        '''
+        drwxr-xr-x  7 adonhwang staff  224 Aug  4 14:05 .
+        drwxr-xr-x 17 adonhwang staff  544 Nov 24 21:29 ..
+        -rw-r--r--  1 adonhwang staff 5453 Aug  3 12:09 aiagent_registry_mcp_client.py
+        -rw-r--r--  1 adonhwang staff    0 Aug  3 12:05 aiagent_registry_mcp_client.py~
+        -rw-r--r--  1 adonhwang staff 1362 Aug  3 12:04 aiagent_registry_mcp_server.py
+        -rw-r--r--  1 adonhwang staff    0 Aug  3 12:05 aiagent_registry_mcp_server.py~
+        '''
+    ) + '''"}'''
+)
+
+
+BEDROCK_FEWSHOTS = [BEDROCK_FEWSHOT_1, BEDROCK_FEWSHOT_2, BEDROCK_FEWSHOT_3]
+
+
+def get_message_prompt_bedrock_image(image_data: list[InputData], config: Config) -> list[dict[str, Any]]:
+    messages = [
+        dict(
+            image=dict(
+                format=optimized.image_format,
+                source=dict(bytes=optimized.image_bytes),
+            )
+        )
+        for idata in image_data if (optimized := optimize_image(idata, config))
+    ]
+    return messages
+
+
+BEDROCK_CACHEPOINT = [dict(cachePoint={"type": "default"})]
+
+
+def get_message_prompt_bedrock_fewshot(fewshots: list[BedrockFewshot], config: Config) -> list[dict[str, Any]]:
+    messages = []
+    for fs in fewshots:
+        input_data = get_input_data(fs.image_path, config=config)
+        image_message = get_message_prompt_bedrock_image([input_data], config)
+        messages.append(
             dict(
                 role="user",
-                content=[
-                    dict(text=BEDROCK_USER.format()),
-                    dict(text=RESULT_DATA_SCHEMA),
-                    #dict(cachePoint={"type": "default"}),
-                    dict(
-                        image=dict(
-                            format=input_data.image_format,
-                            source=dict(bytes=input_data.image_bytes)
-                        )
-                    )
-                ]
+                content=image_message + BEDROCK_CACHEPOINT,
             )
-        ]
-        response = config.client.converse(modelId=config.model.value.key, messages=messages)
+        )
+        messages.append(
+            dict(
+                role="assistant",
+                content=[dict(text=fs.text)],
+            )
+        )
+    return messages
+
+def get_fewshot_data_bedrock(config: Config) -> list[dict[str, Any]]:
+    fewshots = get_message_prompt_bedrock_fewshot(BEDROCK_FEWSHOTS, config)
+    return fewshots
+
+
+def get_fewshot_data(config: Config) -> list[dict[str, Any]]:
+    match config.model.value.provider:
+        case ProviderType.bedrock:
+            return get_fewshot_data_bedrock(config)
+        case ProviderType.ollama:
+            return []
+
+
+def get_messages_prompt_bedrock(request: Request) -> list[dict[str,Any]]:
+    input_data = request.input_data
+    config = request.config
+    messages = [
+        dict(
+            role="user",
+            content=[
+                dict(text=BEDROCK_USER.format()),
+                dict(text=RESULT_DATA_SCHEMA),
+            ]
+        )
+    ] \
+    + request.fewshot_data \
+    + [
+        dict(
+            role="user",
+            content=[
+                dict(
+                    image=dict(
+                        format=input_data.image_format,
+                        source=dict(bytes=input_data.image_bytes),
+                    )
+                )
+            ]
+        )
+    ]
+    return messages
+
+
+def call_bedrock(request: Request) -> Extraction | Exception:
+    try:
+        input_data = request.input_data
+        config = request.config
+        system = get_system_prompt_bedrock(request)
+        messages = get_messages_prompt_bedrock(request)
+        response = config.client.converse(modelId=config.model.value.key, system=system, messages=messages)
         
         # # Add optimization metadata to response if it exists
         # if optimization_metadata:
@@ -558,13 +743,15 @@ def call_bedrock(prompt: str, input_data: InputData, config: Config) -> Extracti
         raise e
 
 
-def call_ollama(prompt: str, image: Path, config: Config) -> Extraction | Exception:
+def call_ollama(request: Request) -> Extraction | Exception:
     try:
+        input_data = request.input_data
+        config = request.config
         print(f"input data: {input_data}")
 
         payload = input_data.base64_bytes.decode("UTF-8")
         messages = [
-            dict(role="system", content=SYSTEM),
+            dict(role="system", content=OLLAMA_SYSTEM),
             dict(role="user", content=prompt, images=[payload])
         ]
         response = config.client.chat(model=config.model.value.key, messages=messages, format="json", stream=False)
@@ -591,12 +778,14 @@ def call_ollama(prompt: str, image: Path, config: Config) -> Extraction | Except
     #     return e
 
 
-def get_extracted_text(prompt: str, input_data: InputData, config: Config) -> Extraction | Exception:
+def get_extracted_text(request: Request) -> Extraction | Exception:
+    input_data = request.input_data
+    config = request.config
     print(
         trim(
             f"""
             provider: {config.model.value.provider}
-            image_file={input_data.image_file}
+            input_file={input_data.input_file}
             original_size={input_data.original_size}
             image_size={input_data.image_size}
             base64_size={input_data.base64_size}
@@ -611,15 +800,19 @@ def get_extracted_text(prompt: str, input_data: InputData, config: Config) -> Ex
         
     match config.model.value.provider:
         case ProviderType.bedrock:
-            return call_bedrock(prompt, input_data, config)
+            return call_bedrock(request)
         case ProviderType.ollama:
-            return call_ollama(prompt, input_data, config)
+            return call_ollama(request)
 
 
-def write_file(data: Data, result: str, output_prefix: str, input_base: str, config: Config) -> None:
+def write_file(request: Request, data: Data, result: str) -> None:
+    input_data = request.input_data
+    input_base = input_data.input_base
+    output_prefix = request.output_prefix
+    batch = request.batch
+    config = request.config
     text = data.text
     filename = data.filename
-    batch = data.batch
 
     output_dir = Path("./output") / f"{output_prefix}{batch:05d}"
     
@@ -646,11 +839,15 @@ def write_file(data: Data, result: str, output_prefix: str, input_base: str, con
     print(f"Appended to {filename}:\n---\n{text}\n---\n\n")
     
 
-def write_json(data: Data, result: str, output_prefix: str, input_base: str, config: Config) -> None:
+def write_json(request: Request, data: Data, result: str) -> None:
+    input_data = request.input_data
+    output_prefix = request.output_prefix
+    batch = request.batch
+    config = request.config
     input_file = data.input_file
+    input_base = input_data.input_base
     text = data.text
     filename = data.filename
-    batch = data.batch
     
     json_file = input_file.with_name(f"{input_file.name}--{config.model.name}.json")
     try:
@@ -668,32 +865,42 @@ def write_json(data: Data, result: str, output_prefix: str, input_base: str, con
             print(f"Failed to write error JSON: {e2}", file=sys.stderr)
 
     
-def write_output(data: Data, result: str, output_prefix: str, input_base: str, config: Config) -> None:
+def write_output(request: Request, data: Data, result: str) -> None:
+    config = request.config
     match config.mode:
         case ModeType.file:
-            return write_file(data, result, output_prefix, input_base, config)
+            return write_file(request, data, result)
         case ModeType.json:
-            return write_json(data, result, output_prefix, input_base, config)
+            return write_json(request, data, result)
 
 
-def prepare_input_bedrock(input_data: InputData, config: Config) -> InputData:
+def prepare_input_bedrock(request: Request) -> InputData:
+    input_data = request.input_data
+    config = request.config
     optimized = optimize_image(input_data, config)
     return optimized
 
-def prepare_input_ollama(input_data: InputData, config: Config) -> InputData:
+def prepare_input_ollama(request: Request) -> InputData:
+    input_data = request.input_data
+    config = request.config
     return input_data
 
-def prepare_input(input_data: InputData, config: Config) -> InputData:
+def prepare_input(request: Request) -> InputData:
+    config = request.config
     match config.model.value.provider:
         case ProviderType.bedrock:
-            return prepare_input_bedrock(input_data, config)
+            return prepare_input_bedrock(request)
         case ProviderType.ollama:
-            return prepare_input_ollama(input_data, config)
+            return prepare_input_ollama(request)
         
-def process(input_data: InputData, batch: int, output_prefix: str, config: Config) -> bool | None:
-    input_file = input_data.image_file
+def process(request: Request) -> bool | None:
+    input_data = request.input_data
+    output_prefix = request.output_prefix
+    batch = request.batch
+    config = request.config
+    input_file = input_data.input_file
+    input_base = input_data.input_base
     print(f"= Processing {input_file} (batch {batch})\n")
-    input_base = Path(input_file.name)
     output_dir = Path("./output") / f"{output_prefix}{batch:05d}"
     output_dir.mkdir(parents=True, exist_ok=True)
     err_file = output_dir / input_base.with_suffix(input_base.suffix + ".err")
@@ -708,11 +915,14 @@ def process(input_data: InputData, batch: int, output_prefix: str, config: Confi
                     text="",
                     stop=False,
                     input_file=input_file,
+                    output_prefix=output_prefix,
                     batch=batch,
+                    model_id=config.model.value.key,
+                    provider=config.model.value.provider.name,
                     error=f"Error reading input text file: {e}",
                     image_optimization=None
                 )
-                write_output(error_data, "", output_prefix, input_base, config)
+                write_output(request, error_data, "")
             case ModeType.file:
                 err_file.write_text(f"Error trying to read input text file: {e}\n")
                 print(f"Input text file read error {e} written to: {err_file}", file=sys.stderr)
@@ -724,9 +934,8 @@ def process(input_data: InputData, batch: int, output_prefix: str, config: Confi
         input_text = ""
 
     input_data.image_text = input_text
-    input_data = prepare_input(input_data, config)
-    prompt = get_prompt(PROMPT, input_data, config)
-    result = get_extracted_text(prompt, input_data, config)
+    input_data = prepare_input(request)
+    result = get_extracted_text(request)
     if isinstance(result, subprocess.TimeoutExpired):
         print(f"Error: Command timed out after 5 minutes", file=sys.stderr)
         match config.mode:
@@ -736,11 +945,14 @@ def process(input_data: InputData, batch: int, output_prefix: str, config: Confi
                     text="",
                     stop=False,
                     input_file=input_file,
+                    output_prefix=output_prefix,
                     batch=batch,
+                    model_id=config.model.value.key,
+                    provider=config.model.value.provider.name,
                     error="TIMEOUT: Command exceeded 5 minute limit",
                     image_optimization=None
                 )
-                write_output(error_data, "", output_prefix, input_base, config)
+                write_output(request, error_data, "")
             case ModeType.file:
                 err_file.write_text("TIMEOUT: Command exceeded 5 minute limit\n")
                 print(f"Timeout message written to: {err_file}", file=sys.stderr)
@@ -772,12 +984,15 @@ def process(input_data: InputData, batch: int, output_prefix: str, config: Confi
                     text="",
                     stop=False,
                     input_file=input_file,
+                    output_prefix=output_prefix,
                     batch=batch,
+                    model_id=config.model.value.key,
+                    provider=config.model.value.provider.name,
                     response=result.response,
                     error=f"JSON parse error: {e}",
                     image_optimization=image_opt
                 )
-                write_output(error_data, str(result), output_prefix, input_base, config)
+                write_output(request, error_data, str(result))
             case ModeType.file:
                 err_file.write_text(str(result))
                 print(f"Raw output written to: {err_file}", file=sys.stderr)
@@ -802,12 +1017,15 @@ def process(input_data: InputData, batch: int, output_prefix: str, config: Confi
                     text=json_data.get("text", ""),
                     stop=stop,
                     input_file=input_file,
+                    output_prefix=output_prefix,
                     batch=batch,
+                    model_id=config.model.value.key,
+                    provider=config.model.value.provider.name,
                     response=result.response,
                     error="Missing required fields (text or filename) in extraction output",
                     image_optimization=image_opt
                 )
-                write_output(error_data, str(result), output_prefix, input_base, config)
+                write_output(request, error_data, str(result))
                 return None
             case ModeType.file:
                 sys.exit(1)
@@ -823,12 +1041,15 @@ def process(input_data: InputData, batch: int, output_prefix: str, config: Confi
         text=json_data.get("text", ""),
         stop=stop,
         input_file=input_file,
+        output_prefix=output_prefix,
         batch=batch,
+        model_id=config.model.value.key,
+        provider=config.model.value.provider.name,
         response=result.response,
         image_optimization=image_optimization,
     )
     
-    write_output(data, result.content, output_prefix, input_base, config)
+    write_output(request, data, result.content)
         
     if data.stop:
         print(f"Stop flag encountered, incrementing batch: {output}")
@@ -839,13 +1060,22 @@ def process(input_data: InputData, batch: int, output_prefix: str, config: Confi
 
 def go(input_path: Path, output_prefix: str, config: Config):
     batch = 0
+
+    fewshot_data = get_fewshot_data(config)
     
     if input_path.is_file():
         input_data = get_input_data(input_path, config)
         if not input_data:
             print(f"Error: {input_path} is not a valid input file", file=sys.stderr)
             sys.exit(1)
-        process(input_data, batch, output_prefix, config)
+        request = Request(
+            input_data=input_data,
+            fewshot_data=fewshot_data,
+            output_prefix=output_prefix,
+            batch=batch,
+            config=config,
+        )
+        process(request)
     elif input_path.is_dir():
         files = sorted(input_path.iterdir(), key=lambda p: p.name)
         for filepath in files:
@@ -855,7 +1085,14 @@ def go(input_path: Path, output_prefix: str, config: Config):
             input_data = get_input_data(filepath, config)
             if not input_data:
                 continue
-            stop = process(input_data, batch, output_prefix, config)
+            request = Request(
+                input_data=input_data,
+                fewshot_data=fewshot_data,
+                output_prefix=output_prefix,
+                batch=batch,
+                config=config,
+            )
+            stop = process(request)
             if stop:
                 batch += 1
 
@@ -906,7 +1143,8 @@ def parse_args() -> argparse.Namespace:
 def main():
     args = parse_args()
     config = create_config(args)
-    go(Path(args.input_path).expanduser(), args.output_prefix, config)
+    input_path = Path(args.input_path).expanduser()
+    go(input_path, args.output_prefix, config)
     sys.exit(0)
 
 
@@ -915,3 +1153,4 @@ if __name__ == "__main__":
 
 
 #for f in ~/prv/reconstruction/PXL_20251125_022724846.jpg
+#for i in *.jpg; do date; echo = $i; uv tool run docling --verbose --from image --to text --output $i; date; done
