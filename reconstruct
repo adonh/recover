@@ -1,0 +1,837 @@
+#!/usr/bin/env -S uv run --script
+#
+# /// script
+# dependencies = ["boto3", "ollama", "pydantic", "Pillow"]
+# ///
+import argparse
+import base64
+import io
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from enum import Enum, StrEnum, auto
+from pathlib import Path
+from textwrap import dedent
+from typing import Any, Self
+
+from PIL import Image
+
+import boto3
+from ollama import Client as OllamaClient
+from pydantic import BaseModel
+
+# ./recover ~/prv/reconstruction/0 0
+#uv tool run --python=3.12 docling --verbose --from image --to text --output . *.jpg
+
+
+type BedrockClient = Any
+
+
+@dataclass
+class ProviderData:
+    key: str
+    image_formats: set[str] | None
+
+
+class ProviderType(ProviderData, Enum):
+    bedrock = "bedrock", set(["jpeg", "png", "gif", "webp"])
+    ollama = "ollama", None
+
+
+@dataclass
+class ModelData:
+    key: str
+    provider: ProviderType
+    max_image_bytes: int | None = None
+
+
+class ModelType(ModelData, Enum):
+    claude4 = "us.anthropic.claude-sonnet-4-20250514-v1:0", ProviderType.bedrock, 5242880
+    gemma = "gemma3:27b", ProviderType.ollama, None
+    granite = "granite3.2-vision:2b", ProviderType.ollama, None
+    llama = "llama3.2-vision:latest", ProviderType.ollama, None
+    llava = "llava:13b", ProviderType.ollama, None
+    mistral = "mistral-small3.2:24b", ProviderType.ollama, None
+
+    @classmethod
+    def default(cls) -> Self:
+        return ModelType.claude4
+
+@dataclass
+class Config:
+    model: ModelType
+    client: OllamaClient | BedrockClient
+
+
+class Data(BaseModel):
+    filename: str
+    text: str
+    stop: bool
+    input_file: Path
+    output_prefix: str
+    batch: int
+    model_id: str
+    provider: str
+    response: dict[str, Any] | None = None
+    orig_filename: str | None = None
+    error: str | None = None
+    image_optimization: dict[str, Any] | None = None
+    output_file: Path | None = None
+    input_text: str | None = None
+
+
+@dataclass
+class Response:
+    response: dict[str, Any]
+
+    @property
+    def content(self) -> str:
+        return self.response["output"]["message"]["content"][0]["text"]
+
+
+class Result(BaseModel):
+    data: Data
+    response: dict[str, Any] | None
+    text: str | None = None
+    continued: bool | None = None
+    error: str | None = None
+    output_file: Path | None = None
+    
+
+@dataclass
+class InputData:
+    input_file: Path
+    input_base: Path
+
+    original_size: int
+    original_bytes: bytes
+    original_format: str
+
+    base64_size: int
+    base64_bytes: bytes
+
+    image_size: int
+    image_bytes: bytes
+    image_format: str
+    image_text: str | None = None
+    image_quality: int | None = None
+    image_scale: float | None = None
+
+
+@dataclass
+class Request:
+    data: Data
+    fewshot_data: list[dict[str, Any]]
+    output_prefix: str
+    last_file: Path | None
+    config: Config
+
+
+#RESULT_DATA_SCHEMA = json.dumps(ResultData.model_json_schema())
+
+
+def trim(text: str) -> str:
+    return dedent(text).strip()
+
+#f'You are an expert OCR tool that can extract text from screenshot images of an emacs editor on MacOS. Extract all the text verbatim without adding any summaries, top-to-bottom, from this image of a fragment text. Ignore the colors or underlined text. Treat all text as monochrome. Make sure that the extracted text is indeed in the image. Do not output text that is not in the image. Do not make up any text or code as the output. Preserve the formatting by using markdown format. Note that the bottom of the image has a bar with the filename of the file that is being displayed plus metadata. For example, it will say something like "__init__.py (Python)    49:643:123:3%". Do not include the status bar text. If you think the last part of the text is from the status bar, make sure to omit it. Output the result as a json, with the text in field called "text" and the filename in field called "filename". Make sure the "text" output field is formatted as markdown to preserve the formatting in the image text. However, omit the markdown triple back-tick guard in the output. I do not need that to understand you. Do NOT suggest any sample output. If you cannot extract any text from the image, just return an empty value for "text" field in the json and nothing else. Separately, if the image looks like a screenshot of a filesystem directory listing from "ls -la" (a hint is if there "Dired" in the footer), add a bool field "stop": true to the json.{input_text}\n\n{input_file}'
+
+OLLAMA_SYSTEM = "OCR tool. Transcribe text from images to JSON."
+
+PROMPT = trim(
+    '''
+    What text is in this image? Transcribe exactly what you see. Keep formatting with markdown.
+    Do not invent text. Include all text from all areas of the screen.
+    Ignore any status bar at the very bottom of the screen.
+    If status bar shows a filename, use it. Otherwise use "directory_listing".
+    Return `"stop": true` if the image looks like a unix `ls -la` directory listing.
+    Return: {{"filename":"...","text":"...","stop":...}}
+    {input_text}
+    '''
+)
+
+
+def get_prompt(template: str, request: Request) -> str:
+    input_data = request.input_data
+    subst = dict(input_text=input_data.image_text, input_file=input_data.input_file)
+    return template.format(**subst)
+
+def get_input_text_core(input_file: Path) -> str | Exception:
+    return None
+    try:
+        return input_file.with_suffix(".txt").read_text()
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        return e
+
+
+def get_input_text(input_file: Path) -> str:
+    input_text = get_input_text_core(input_file)
+    input_text = input_text and f" I tried to read the image myself and this is the text fragments I could make out. Note that the last part of the text is probably the status bar text instead of the actual text in the image. Only use the text fragments if you are having trouble understanding the image tex. Do not take my reading of the file too seriously. Just keep that in the back of your mind. More importantly, my reading of the fragments contains NO formatting. It is just the raw words at best. So just use the text fragments as hints to help you extract the text more accurately. Do not use the text fragments for any formatting decisions. Do not put much more weight into the values otherwise. Here are the fragments:\n```{input_text}\n```"
+    return input_text
+
+BEDROCK_SYSTEM = "OCR tool. Transcribe text from images to JSON."
+
+BEDROCK_SYSTEM = trim(
+    '''
+    You are a text alignment and merging assistant.
+    
+    Your task:
+    Given (1) the full contents of an existing file and (2) a possible text fragment that may follow it, determine whether the fragment is a continuation of the existing content. Then produce the best merged version of the two texts without generating or inferring any new text.
+
+    ## Rules and Requirements
+    
+    1. No generation, no completion, no inference.
+        - You may only use text that appears verbatim in either the existing content or the fragment.
+        - You must not invent, interpolate, or guess missing text.
+    2. Goal: best merged content.
+        - If the fragment clearly continues the existing content and overlaps or aligns, merge them at the correct boundary.
+        - If the fragment is unrelated or cannot be aligned without inventing text, treat it as separate.
+    3. Detect continuation.
+        - continued = true if the fragment is an actual continuation or overlapping continuation of the existing content.
+        - continued = false otherwise.
+    4. Return text exactly.
+        - Preserve formatting, whitespace, punctuation, and character casing exactly as given.
+        - Do not add or remove anything unless it is deduplication of an overlapping region.
+        
+    ## Output format (JSON)
+
+    Return a JSON object (without the markdown wrapper) with these fields:
+    ```
+    {{
+      "text": <<merged content OR fragment content by itself depending on `continued`>>,
+      "continued": <<true|false>>
+    }}
+    ```
+
+    ## Merging rules
+    - When continuation is true: return the merged content (existing + fragment, properly deduplicated at the overlap).
+    - When continuation is false: return only the fragment’s text as "text".
+    '''
+)
+
+
+def get_data(data_file: Path, config: Config) -> Data | None:
+    txt = data_file.read_text()
+    dta = Data.model_validate_json(txt)
+    return dta
+    
+
+def get_system_prompt_bedrock(request: Request) -> list[dict[str,str]]:
+    config = request.config
+    subst = dict(input_text="")
+    return [dict(text=BEDROCK_SYSTEM.format(**subst))]
+
+
+@dataclass
+class BedrockFewshot:
+    existing: str
+    fragment: str
+    output: str
+
+BEDROCK_FEWSHOT_1 = BedrockFewshot(
+    existing="",
+    fragment=trim(
+        '''
+        [project]
+        name = "A2APOC"
+        version = "0.1.0"
+        description = "A2A POC"
+        requires-python = ">=3.12.1"
+
+        dependencies = [
+            "a2a-sdk>=0.2.16",
+            "arize-phoenix>=11.11.0",
+            "asyncclick>=8.1.8",
+            "boto3>=1.39.13",
+            "brq>=0.5.0",
+            "click>=8.2.1",
+            "duckduckgo-search-api>=0.1.5",
+            "elasticsearch>=8.15.0",
+            "fastapi[standard]>=0.116.1",
+            "fastmcp>=2.11.1",
+            "httpx>=0.28.1",
+            "jinja2>=3.1.6",
+            "jwcrypto>=1.5.6",
+            "jwt>=1.4.0",
+            "langchain-anthropic>=0.3.17",
+            "langchain-aws>=0.2.29",
+            "langchain-community>=0.3.27",
+            "langchain-core>=0.3.72",
+            "langchain-experimental>=0.3.4",
+            "langchain-mcp-adapters>=0.1.9",
+            "langchain-ollama>=0.3.6",
+            "langchain-openai>=0.3.28",
+            "langchain-text-splitters>=0.3.9",
+            "langchain>=0.3.27",
+            "langfuse>=3.2.1",
+            "langgraph-checkpoint>=2.1.1",
+            "langgraph-supervisor>=0.0.28",
+            "langgraph>=0.5.4",
+            "mcp[cli]>=1.12.3",
+            "mermaid-py>=0.8.0",
+            "more-itertools>=10.7.0",
+            "networkx>=3.5",
+        '''
+    ),
+    output=trim(
+        '''
+        [project]
+        name = "A2APOC"
+        version = "0.1.0"
+        description = "A2A POC"
+        requires-python = ">=3.12.1"
+
+        dependencies = [
+            "a2a-sdk>=0.2.16",
+            "arize-phoenix>=11.11.0",
+            "asyncclick>=8.1.8",
+            "boto3>=1.39.13",
+            "brq>=0.5.0",
+            "click>=8.2.1",
+            "duckduckgo-search-api>=0.1.5",
+            "elasticsearch>=8.15.0",
+            "fastapi[standard]>=0.116.1",
+            "fastmcp>=2.11.1",
+            "httpx>=0.28.1",
+            "jinja2>=3.1.6",
+            "jwcrypto>=1.5.6",
+            "jwt>=1.4.0",
+            "langchain-anthropic>=0.3.17",
+            "langchain-aws>=0.2.29",
+            "langchain-community>=0.3.27",
+            "langchain-core>=0.3.72",
+            "langchain-experimental>=0.3.4",
+            "langchain-mcp-adapters>=0.1.9",
+            "langchain-ollama>=0.3.6",
+            "langchain-openai>=0.3.28",
+            "langchain-text-splitters>=0.3.9",
+            "langchain>=0.3.27",
+            "langfuse>=3.2.1",
+            "langgraph-checkpoint>=2.1.1",
+            "langgraph-supervisor>=0.0.28",
+            "langgraph>=0.5.4",
+            "mcp[cli]>=1.12.3",
+            "mermaid-py>=0.8.0",
+            "more-itertools>=10.7.0",
+            "networkx>=3.5",
+        '''
+    ),
+)
+
+BEDROCK_FEWSHOT_2 = BedrockFewshot(
+    existing=trim(
+        '''
+        [project]
+        name = "A2APOC"
+        version = "0.1.0"
+        description = "A2A POC"
+        requires-python = ">=3.12.1"
+
+        dependencies = [
+            "a2a-sdk>=0.2.16",
+            "arize-phoenix>=11.11.0",
+            "asyncclick>=8.1.8",
+            "boto3>=1.39.13",
+            "brq>=0.5.0",
+            "click>=8.2.1",
+            "duckduckgo-search-api>=0.1.5",
+            "elasticsearch>=8.15.0",
+            "fastapi[standard]>=0.116.1",
+            "fastmcp>=2.11.1",
+            "httpx>=0.28.1",
+            "jinja2>=3.1.6",
+            "jwcrypto>=1.5.6",
+            "jwt>=1.4.0",
+            "langchain-anthropic>=0.3.17",
+            "langchain-aws>=0.2.29",
+            "langchain-community>=0.3.27",
+            "langchain-core>=0.3.72",
+            "langchain-experimental>=0.3.4",
+            "langchain-mcp-adapters>=0.1.9",
+            "langchain-ollama>=0.3.6",
+            "langchain-openai>=0.3.28",
+            "langchain-text-splitters>=0.3.9",
+            "langchain>=0.3.27",
+            "langfuse>=3.2.1",
+            "langgraph-checkpoint>=2.1.1",
+            "langgraph-supervisor>=0.0.28",
+            "langgraph>=0.5.4",
+            "mcp[cli]>=1.12.3",
+            "mermaid-py>=0.8.0",
+            "more-itertools>=10.7.0",
+            "networkx>=3.5",
+        '''
+    ),
+    fragment=trim(
+        '''
+        "mermaid-py==0.8.0",
+        "more-itertools==10.7.0",
+        "networkx>=3.5",
+        "omegaconf==2.3.0",
+        "openinference-instrumentation-langchain==0.1.49",
+        "openinference-semantic-conventions==0.1.21",
+        "opensearch-py-ml>=1.2.0",
+        "opensearch-py[async]>=3.0.0",
+        "opentelemetry-api==1.35.0",
+        "opentelemetry-exporter-otlp-proto-http==1.35.0",
+        "opentelemetry-sdk==1.35.0",
+        "partial-json-parser==0.2.1.1.post6",
+        "passlib[bcrypt]==1.7.4",
+        "pathvalidate==3.3.1",
+        "pybase64==1.0.0",
+        "pydantic-settings==2.10.1",
+        "pydantic==2.11.7",
+        "pypdf==5.8.0",
+        "python-dotenv==1.1.1",
+        "python-multipart==0.0.20",
+        "pyyaml==6.0.2",
+        "readability==0.3.6",
+        "typing-extensions==4.14.1",
+        "tzlocal==5.3.1",
+        "uvicorn==0.35.0",
+        ]
+
+        [dependency-groups]
+        dev = [
+        "basedpyright==1.31.0",
+        "black==25.1.0",
+        "coverage==7.10.0",
+        "debugpy==1.8.15",
+        "deptry==0.23.0",
+        "isort==6.0.1",
+        "mypy-extensions==1.1.0",
+        "mypy==1.17.0",
+        "notebook==7.4.4",
+        "plotly==6.2.0",
+        '''
+    ),
+    output=trim(
+        '''
+        [project]
+        name = "A2APOC"
+        version = "0.1.0"
+        description = "A2A POC"
+        requires-python = ">=3.12.1"
+
+        dependencies = [
+            "a2a-sdk>=0.2.16",
+            "arize-phoenix>=11.11.0",
+            "asyncclick>=8.1.8",
+            "boto3>=1.39.13",
+            "brq>=0.5.0",
+            "click>=8.2.1",
+            "duckduckgo-search-api>=0.1.5",
+            "elasticsearch>=8.15.0",
+            "fastapi[standard]>=0.116.1",
+            "fastmcp>=2.11.1",
+            "httpx>=0.28.1",
+            "jinja2>=3.1.6",
+            "jwcrypto>=1.5.6",
+            "jwt>=1.4.0",
+            "langchain-anthropic>=0.3.17",
+            "langchain-aws>=0.2.29",
+            "langchain-community>=0.3.27",
+            "langchain-core>=0.3.72",
+            "langchain-experimental>=0.3.4",
+            "langchain-mcp-adapters>=0.1.9",
+            "langchain-ollama>=0.3.6",
+            "langchain-openai>=0.3.28",
+            "langchain-text-splitters>=0.3.9",
+            "langchain>=0.3.27",
+            "langfuse>=3.2.1",
+            "langgraph-checkpoint>=2.1.1",
+            "langgraph-supervisor>=0.0.28",
+            "langgraph>=0.5.4",
+            "mcp[cli]>=1.12.3",
+            "mermaid-py>=0.8.0",
+            "more-itertools>=10.7.0",
+            "networkx>=3.5",
+        "omegaconf==2.3.0",
+        "openinference-instrumentation-langchain==0.1.49",
+        "openinference-semantic-conventions==0.1.21",
+        "opensearch-py-ml>=1.2.0",
+        "opensearch-py[async]>=3.0.0",
+        "opentelemetry-api==1.35.0",
+        "opentelemetry-exporter-otlp-proto-http==1.35.0",
+        "opentelemetry-sdk==1.35.0",
+        "partial-json-parser==0.2.1.1.post6",
+        "passlib[bcrypt]==1.7.4",
+        "pathvalidate==3.3.1",
+        "pybase64==1.0.0",
+        "pydantic-settings==2.10.1",
+        "pydantic==2.11.7",
+        "pypdf==5.8.0",
+        "python-dotenv==1.1.1",
+        "python-multipart==0.0.20",
+        "pyyaml==6.0.2",
+        "readability==0.3.6",
+        "typing-extensions==4.14.1",
+        "tzlocal==5.3.1",
+        "uvicorn==0.35.0",
+        ]
+
+        [dependency-groups]
+        dev = [
+        "basedpyright==1.31.0",
+        "black==25.1.0",
+        "coverage==7.10.0",
+        "debugpy==1.8.15",
+        "deptry==0.23.0",
+        "isort==6.0.1",
+        "mypy-extensions==1.1.0",
+        "mypy==1.17.0",
+        "notebook==7.4.4",
+        "plotly==6.2.0",
+        '''
+    ),
+)
+
+
+BEDROCK_FEWSHOTS = [BEDROCK_FEWSHOT_1, BEDROCK_FEWSHOT_2]
+
+
+BEDROCK_CACHEPOINT = [dict(cachePoint={"type": "default"})]
+
+
+def get_message_prompt_bedrock_user(existing: str | None, fragment: str) -> list[dict[str, Any]]:
+    ret = []
+    if existing:
+        ret += [
+            dict(text="existing file content:"),
+            dict(text=existing),
+        ]
+    else:
+        ret += [
+            dict(text="absent existing file content." if existing is None else "blank ('') existing file content."),
+        ]
+    ret += [
+        dict(text="possible fragment:"),
+        dict(text=fragment),
+    ]
+    return ret
+
+
+def get_message_prompt_bedrock_fewshot(fewshots: list[BedrockFewshot], config: Config) -> list[dict[str, Any]]:
+    messages = []
+    for fs in fewshots:
+        messages.append(
+            dict(
+                role="user",
+                content=get_message_prompt_bedrock_user(fs.existing, fs.fragment) + BEDROCK_CACHEPOINT,
+            )
+        )
+        messages.append(
+            dict(
+                role="assistant",
+                content=[dict(text=json.dumps(dict(text=fs.output, continued=True)))] + BEDROCK_CACHEPOINT,
+            )
+        )
+    return messages
+
+def get_fewshot_data_bedrock(config: Config) -> list[dict[str, Any]]:
+    fewshots = get_message_prompt_bedrock_fewshot(BEDROCK_FEWSHOTS, config)
+    return fewshots
+
+
+def get_fewshot_data(config: Config) -> list[dict[str, Any]]:
+    match config.model.value.provider:
+        case ProviderType.bedrock:
+            return get_fewshot_data_bedrock(config)
+        case ProviderType.ollama:
+            return []
+
+
+def get_messages_prompt_bedrock(request: Request, input_text: str | None) -> list[dict[str,Any]]:
+    data = request.data
+    config = request.config
+    text = data.text #.encode("utf-8").decode("unicode_escape")
+    messages = [] \
+    + request.fewshot_data \
+    + [
+        dict(
+            role="user",
+            content=get_message_prompt_bedrock_user(input_text, data.text),
+        )
+    ]
+    return messages
+
+
+def call_bedrock(request: Request, input_text: str | None) -> Response | Exception:
+    try:
+        config = request.config
+        system = get_system_prompt_bedrock(request)
+        messages = get_messages_prompt_bedrock(request, input_text)
+        response = config.client.converse(modelId=config.model.value.key, system=system, messages=messages)
+        
+        # # Add optimization metadata to response if it exists
+        # if optimization_metadata:
+        #     response["_image_optimization"] = optimization_metadata
+
+        ret = Response(response=response)
+
+        return ret
+    except Exception as e:
+        print(f"Exception Bedrock: {e}")
+        raise e
+
+
+def call_ollama(request: Request, input_text: str | None) -> Response | Exception:
+    try:
+        input_data = request.input_data
+        config = request.config
+        print(f"input data: {input_data}")
+
+        payload = input_data.base64_bytes.decode("UTF-8")
+        messages = [
+            dict(role="system", content=OLLAMA_SYSTEM),
+            dict(role="user", content=prompt, images=[payload])
+        ]
+        response = config.client.chat(model=config.model.value.key, messages=messages, format="json", stream=False)
+        response_dict = response.model_dump()
+        
+        # # Add optimization metadata to response if it exists
+        # if optimization_metadata:
+        #     response_dict["_image_optimization"] = optimization_metadata
+            
+        result = Extraction(content=response.message.content.strip(), response=response_dict)
+        return result
+    except Exception as e:
+        raise e
+    # try:
+    #     response = subprocess.run(
+    #         ['ollama', 'run', GRANITE, prompt + "\n\n" + image],
+    #         capture_output=True,
+    #         text=True,
+    #         timeout=300,
+    #     )
+    #     result = Extraction(content=response.stdout.strip(), response=response.__dict__)
+    #     return result
+    # except subprocess.TimeoutExpired as e:
+    #     return e
+
+
+def get_aligned_text(request: Request, input_text: str | None, config: Config) -> Response | Exception:
+    if request.data.stop:
+        response = Response(response=dict(output=dict(message=dict(content=[dict(text=json.dumps(dict(text=request.data.text, continued=False)))]))))
+        print("response:\n", response)
+        return response
+    match config.model.value.provider:
+        case ProviderType.bedrock:
+            response = call_bedrock(request, input_text)
+        case ProviderType.ollama:
+            response = call_ollama(request, input_text)
+    return response            
+
+
+def write_output(request: Request, result: Result) -> None:
+    data = request.data
+    input_text = data.input_text
+    output_prefix = data.output_prefix
+    batch = data.batch
+    config = request.config
+    output_file = data.output_file
+    text = result.text
+    if input_text is not None and not result.continued:
+        output_file = data.output_file = output_file.with_suffix(".next" + output_file.suffix)
+    try:
+        with output_file.open("w") as f:
+            if text:
+                f.write(text)
+    except Exception as e:
+        print(f"Error writing text: {e}", file=sys.stderr)
+        print(f"Raw output:\n{result}", file=sys.stderr)
+        print(f"Filename:\n{filename}", file=sys.stderr)
+        err_file = output_dir / f"{input_base}.err"
+        err_file.write_text(str(result))
+        print(f"Raw output written to: {err_file}", file=sys.stderr)
+        return None
+
+    print(f"Processed {output_file}:\nExisting text:\n---\n{input_text}\n---\nAppended:\n---\n{text}\n---\nOutput file: {output_file}\n\n")
+    
+
+def write_json(request: Request, data: Data, result: str) -> None:
+    input_data = request.input_data
+    output_prefix = request.output_prefix
+    batch = request.batch
+    config = request.config
+    input_file = data.input_file
+    input_base = input_data.input_base
+    text = data.text
+    filename = data.filename
+    
+    json_file = input_file.with_name(f"{input_file.name}--{config.model.name}.json")
+    try:
+        json_data = data.model_dump_json(indent=2)
+        json_file.write_text(json_data)
+        print(f"Wrote JSON output to {json_file}:\n---\n{data.text}\n---\n\n")
+    except Exception as e:
+        print(f"Error writing JSON: {e}", file=sys.stderr)
+        # Even on error, try to write what we have with error info
+        try:
+            data.error = str(e)
+            json_file.write_text(data.model_dump_json(indent=2))
+            print(f"Wrote JSON with error info to {json_file}", file=sys.stderr)
+        except Exception as e2:
+            print(f"Failed to write error JSON: {e2}", file=sys.stderr)
+
+    
+def prepare_input_bedrock(request: Request) -> InputData:
+    input_data = request.input_data
+    config = request.config
+    optimized = optimize_image(input_data, config)
+    return optimized
+
+def prepare_input_ollama(request: Request) -> InputData:
+    input_data = request.input_data
+    config = request.config
+    return input_data
+
+def prepare_input(request: Request) -> InputData:
+    config = request.config
+    match config.model.value.provider:
+        case ProviderType.bedrock:
+            return prepare_input_bedrock(request)
+        case ProviderType.ollama:
+            return prepare_input_ollama(request)
+        
+def process(request: Request) -> Path | None:
+    data = request.data
+    output_prefix = request.output_prefix
+    batch = data.batch
+    config = request.config
+    input_file = data.input_file
+    input_base = input_file.with_name(input_file.stem)
+    print(f"= Processing {input_file} (batch {batch})\n")
+    output_dir = Path("./output") / f"{output_prefix}{batch:05d}"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    err_file = output_dir / input_file.with_suffix(".err")
+
+    filename = (input_file.name + ".out") if data.stop else (data.filename or input_file.with_suffix(input_file.suffix + ".out"))
+    output_file = data.output_file = output_dir / filename
+    input_text = data.input_text = output_file.is_file() and output_file.read_text() or None
+    
+    print(f"Output file: {output_file}\nRetrieved input text:\n---\n{'<NONE>' if input_text is None else input_text}\n---\nOutput file: {output_file}\n")
+
+    response = get_aligned_text(request, input_text, config)
+    if isinstance(response, subprocess.TimeoutExpired):
+        print(f"Error: Command timed out after 5 minutes", file=sys.stderr)
+        write_output(request, data, None)
+        return None
+
+    # Strip markdown code block formatting if present
+    output = response.content.strip()
+    if 0 <= (guard := output.find('```json')):
+        output = output[guard + len('```json'):]
+    if output.endswith('```'):
+        output = output[:-3]
+    output = output.strip()
+    print(f"Response:\n---\n{response.content}\n---\n")#  @@@ adonhwang: 2025-12-06:
+    try:
+        json_data = json.loads(output)
+    except json.JSONDecodeError as e:
+        print(f"Error parsing JSON: {e}", file=sys.stderr)
+        print(f"Raw output:\n{response.content}", file=sys.stderr)
+        print(f"Filtered output:\n{output}", file=sys.stderr)
+        result = Result(data=data, response=response.response, error=f"JSON parse error: {e}")
+        write_output(request, response)
+        return None
+
+    result = Result(data=data, response=response.response, **json_data)
+    write_output(request, result)
+        
+    return result.output_file
+
+
+def go(input_path: Path, output_prefix: str, config: Config):
+    last_file: Path | None = None
+    fewshot_data = get_fewshot_data(config)
+    
+    if input_path.is_file():
+        data = get_data(input_path, config)
+        if not data:
+            print(f"Error: {input_path} is not a valid input file", file=sys.stderr)
+            sys.exit(1)
+        request = Request(
+            data=data,
+            fewshot_data=fewshot_data,
+            output_prefix=output_prefix,
+            last_file=last_file,
+            config=config,
+        )
+        last_file = process(request)
+    elif input_path.is_dir():
+        files = sorted(input_path.iterdir(), key=lambda p: p.name)
+        for filepath in files:
+            if not filepath.is_file() or filepath.suffix != ".json":
+                continue
+            
+            data = get_data(filepath, config)
+            if not data:
+                continue
+
+            request = Request(
+                data=data,
+                fewshot_data=fewshot_data,
+                output_prefix=output_prefix,
+                last_file=last_file,
+                config=config,
+            )
+            last_file = process(request)
+
+            time.sleep(random.randint(1, 5))
+    else:
+        print(f"Error: {input_path} is not a valid file or directory", file=sys.stderr)
+        sys.exit(1)
+
+
+def create_client(model: ModelType) -> OllamaClient | BedrockClient:
+    match model.value.provider:
+        case ProviderType.bedrock:
+            client = boto3.client("bedrock-runtime", region_name="us-east-1")
+            return client
+        case ProviderType.ollama:
+            client = OllamaClient(host='http://localhost:11434', timeout=300)
+            return client   
+
+
+def create_config(args: argparse.Namespace) -> Config:
+    model = ModelType[args.model]
+    client = create_client(model)
+    return Config(model=model, client=client)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="OCR tool to extract text from images")
+    parser.add_argument("input_path", help="Input file or directory containing recovery data")
+    parser.add_argument("output_prefix", help="Output prefix for organizing results")
+    parser.add_argument(
+        "-m", "--model",
+        choices=[m.name for m in ModelType],
+        default=ModelType.default().name,
+        help=f"Model to use for text extraction (default: {ModelType.default().name})"
+    )
+    
+    args = parser.parse_args()
+    return args
+
+
+def main():
+    args = parse_args()
+    config = create_config(args)
+    input_path = Path(args.input_path).expanduser()
+    go(input_path, args.output_prefix, config)
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()
+
+
+#for f in ~/prv/reconstruction/PXL_20251125_022724846.jpg
+#for i in *.jpg; do date; echo = $i; uv tool run docling --verbose --from image --to text --output $i; date; done
