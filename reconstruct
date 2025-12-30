@@ -97,6 +97,7 @@ class Response:
 class Result(BaseModel):
     data: Data
     response: dict[str, Any] | None
+    overlap: str | None = None
     text: str | None = None
     continued: bool | None = None
     error: str | None = None
@@ -121,6 +122,12 @@ class InputData:
     image_text: str | None = None
     image_quality: int | None = None
     image_scale: float | None = None
+
+
+@dataclass
+class LastFile:
+    output_file: Path | None = None
+    last_file: Path | None = None
 
 
 @dataclass
@@ -182,7 +189,7 @@ BEDROCK_SYSTEM = trim(
     You are a text alignment and merging assistant.
     
     Your task:
-    Given (1) the full contents of an existing file and (2) a possible text fragment that may follow it, determine whether the fragment is a continuation of the existing content. Then produce the best merged version of the two texts without generating or inferring any new text.
+    Given (1) the full contents of an existing file and (2) a possible text fragment that may follow it, determine whether the fragment is a continuation of the existing content. Then produce the portion of the text fragment that best continues the contents of the existing file. Do not generate or infer any new text.
 
     ## Rules and Requirements
     
@@ -204,13 +211,14 @@ BEDROCK_SYSTEM = trim(
     Return a JSON object (without the markdown wrapper) with these fields:
     ```
     {{
-      "text": <<merged content OR fragment content by itself depending on `continued`>>,
+      "overlap": <<the overlapping text between existing and fragment, or null if none>>,
+      "text": <<fragment content that is not part of the overlap OR whole fragment content, depending on `continued`>>,
       "continued": <<true|false>>
     }}
     ```
 
     ## Merging rules
-    - When continuation is true: return the merged content (existing + fragment, properly deduplicated at the overlap).
+    - When continuation is true: return the merged content (subset of fragment, properly deduplicated at the overlap).
     - When continuation is false: return only the fragment’s text as "text".
     '''
 )
@@ -232,7 +240,9 @@ def get_system_prompt_bedrock(request: Request) -> list[dict[str,str]]:
 class BedrockFewshot:
     existing: str
     fragment: str
+    overlap: str | None
     output: str
+    cache: bool = True
 
 BEDROCK_FEWSHOT_1 = BedrockFewshot(
     existing="",
@@ -279,6 +289,7 @@ BEDROCK_FEWSHOT_1 = BedrockFewshot(
             "networkx>=3.5",
         '''
     ),
+    overlap=None,
     output=trim(
         '''
         [project]
@@ -411,47 +422,15 @@ BEDROCK_FEWSHOT_2 = BedrockFewshot(
         "plotly==6.2.0",
         '''
     ),
+    overlap=trim(
+        '''
+        "mermaid-py==0.8.0",
+        "more-itertools==10.7.0",
+        "networkx>=3.5",
+        '''
+    ),
     output=trim(
         '''
-        [project]
-        name = "A2APOC"
-        version = "0.1.0"
-        description = "A2A POC"
-        requires-python = ">=3.12.1"
-
-        dependencies = [
-            "a2a-sdk>=0.2.16",
-            "arize-phoenix>=11.11.0",
-            "asyncclick>=8.1.8",
-            "boto3>=1.39.13",
-            "brq>=0.5.0",
-            "click>=8.2.1",
-            "duckduckgo-search-api>=0.1.5",
-            "elasticsearch>=8.15.0",
-            "fastapi[standard]>=0.116.1",
-            "fastmcp>=2.11.1",
-            "httpx>=0.28.1",
-            "jinja2>=3.1.6",
-            "jwcrypto>=1.5.6",
-            "jwt>=1.4.0",
-            "langchain-anthropic>=0.3.17",
-            "langchain-aws>=0.2.29",
-            "langchain-community>=0.3.27",
-            "langchain-core>=0.3.72",
-            "langchain-experimental>=0.3.4",
-            "langchain-mcp-adapters>=0.1.9",
-            "langchain-ollama>=0.3.6",
-            "langchain-openai>=0.3.28",
-            "langchain-text-splitters>=0.3.9",
-            "langchain>=0.3.27",
-            "langfuse>=3.2.1",
-            "langgraph-checkpoint>=2.1.1",
-            "langgraph-supervisor>=0.0.28",
-            "langgraph>=0.5.4",
-            "mcp[cli]>=1.12.3",
-            "mermaid-py>=0.8.0",
-            "more-itertools>=10.7.0",
-            "networkx>=3.5",
         "omegaconf==2.3.0",
         "openinference-instrumentation-langchain==0.1.49",
         "openinference-semantic-conventions==0.1.21",
@@ -492,29 +471,45 @@ BEDROCK_FEWSHOT_2 = BedrockFewshot(
     ),
 )
 
+BEDROCK_FEWSHOT_3 = BedrockFewshot(
+    existing="CDEFGHIJKLMNOPQRST",
+    fragment="PQRSTUVWXYZabcdefg",
+    overlap="PQRST",
+    output="CDEFGHIJKLMNOPQRSTUVWXYZabcdefg",
+    cache=False,
+)
 
-BEDROCK_FEWSHOTS = [BEDROCK_FEWSHOT_1, BEDROCK_FEWSHOT_2]
+BEDROCK_FEWSHOTS = [BEDROCK_FEWSHOT_1, BEDROCK_FEWSHOT_2, BEDROCK_FEWSHOT_3]
 
 
 BEDROCK_CACHEPOINT = [dict(cachePoint={"type": "default"})]
 
 
 def get_message_prompt_bedrock_user(existing: str | None, fragment: str) -> list[dict[str, Any]]:
-    ret = []
+    txt = ""
     if existing:
-        ret += [
-            dict(text="existing file content:"),
-            dict(text=existing),
-        ]
+        txt += f"existing file content:\n{existing}\n"
     else:
-        ret += [
-            dict(text="absent existing file content." if existing is None else "blank ('') existing file content."),
-        ]
-    ret += [
-        dict(text="possible fragment:"),
-        dict(text=fragment),
-    ]
+        txt += f"absent existing file content.\n" if existing is None else "blank ('') existing file content.\n"
+    txt += f"possible fragment:\n{fragment}\n"
+    ret = [dict(text=txt)]
     return ret
+    
+    # ret = []
+    # if existing:
+    #     ret += [
+    #         dict(text="existing file content:"),
+    #         dict(text="existing"),
+    #     ]
+    # else:
+    #     ret += [
+    #         dict(text="absent existing file content." if existing is None else "blank ('') existing file content."),
+    #     ]
+    # ret += [
+    #     dict(text="possible fragment:"),
+    #     dict(text=fragment),
+    # ]
+    # return ret
 
 
 def get_message_prompt_bedrock_fewshot(fewshots: list[BedrockFewshot], config: Config) -> list[dict[str, Any]]:
@@ -523,13 +518,13 @@ def get_message_prompt_bedrock_fewshot(fewshots: list[BedrockFewshot], config: C
         messages.append(
             dict(
                 role="user",
-                content=get_message_prompt_bedrock_user(fs.existing, fs.fragment) + BEDROCK_CACHEPOINT,
+                content=get_message_prompt_bedrock_user(fs.existing, fs.fragment) + (BEDROCK_CACHEPOINT if fs.cache else []),
             )
         )
         messages.append(
             dict(
                 role="assistant",
-                content=[dict(text=json.dumps(dict(text=fs.output, continued=True)))] + BEDROCK_CACHEPOINT,
+                content=[dict(text=json.dumps(dict(overlap=fs.overlap, text=fs.output, continued=True)))] + (BEDROCK_CACHEPOINT if fs.cache else []),
             )
         )
     return messages
@@ -564,9 +559,11 @@ def get_messages_prompt_bedrock(request: Request, input_text: str | None) -> lis
 
 def call_bedrock(request: Request, input_text: str | None) -> Response | Exception:
     try:
+        data = request.data
         config = request.config
         system = get_system_prompt_bedrock(request)
         messages = get_messages_prompt_bedrock(request, input_text)
+        print(f"Invoking bedrock for {data.input_file} - {data.output_file}", file=sys.stderr)
         response = config.client.converse(modelId=config.model.value.key, system=system, messages=messages)
         
         # # Add optimization metadata to response if it exists
@@ -577,7 +574,7 @@ def call_bedrock(request: Request, input_text: str | None) -> Response | Excepti
 
         return ret
     except Exception as e:
-        print(f"Exception Bedrock: {e}")
+        print(f"Exception Bedrock: {e}", file=sys.stderr)
         raise e
 
 
@@ -585,7 +582,7 @@ def call_ollama(request: Request, input_text: str | None) -> Response | Exceptio
     try:
         input_data = request.input_data
         config = request.config
-        print(f"input data: {input_data}")
+        print(f"input data: {input_data}", file=sys.stderr)
 
         payload = input_data.base64_bytes.decode("UTF-8")
         messages = [
@@ -617,10 +614,6 @@ def call_ollama(request: Request, input_text: str | None) -> Response | Exceptio
 
 
 def get_aligned_text(request: Request, input_text: str | None, config: Config) -> Response | Exception:
-    if request.data.stop:
-        response = Response(response=dict(output=dict(message=dict(content=[dict(text=json.dumps(dict(text=request.data.text, continued=False)))]))))
-        print("response:\n", response)
-        return response
     match config.model.value.provider:
         case ProviderType.bedrock:
             response = call_bedrock(request, input_text)
@@ -629,30 +622,40 @@ def get_aligned_text(request: Request, input_text: str | None, config: Config) -
     return response            
 
 
-def write_output(request: Request, result: Result) -> None:
+def write_output(request: Request, result: Result) -> LastFile:
+    #breakpoint()#  @@@ adonhwang: 2025-12-07:
     data = request.data
     input_text = data.input_text
-    output_prefix = data.output_prefix
+    output_prefix = request.output_prefix
     batch = data.batch
     config = request.config
-    output_file = data.output_file
+    last_file = request.last_file
+    output_file = data.output_file == last_file.output_file and last_file.last_file or data.output_file
     text = result.text
     if input_text is not None and not result.continued:
-        output_file = data.output_file = output_file.with_suffix(".next" + output_file.suffix)
+        seq = 0
+        stem = data.output_file.stem
+        suffix = data.output_file.suffix
+        while output_file.is_file():
+            seq += 1
+            output_file = output_file.with_name(stem + f".LAST{seq}" + suffix)
     try:
-        with output_file.open("w") as f:
+        with output_file.open("a") as f:
             if text:
                 f.write(text)
+        print(f"Raw output written to: {output_file}", file=sys.stderr)
+        ret = LastFile(output_file=data.output_file, last_file=output_file)
+        return ret
     except Exception as e:
         print(f"Error writing text: {e}", file=sys.stderr)
         print(f"Raw output:\n{result}", file=sys.stderr)
-        print(f"Filename:\n{filename}", file=sys.stderr)
+        print(f"Output file:\n{output_file}", file=sys.stderr)
         err_file = output_dir / f"{input_base}.err"
         err_file.write_text(str(result))
         print(f"Raw output written to: {err_file}", file=sys.stderr)
         return None
 
-    print(f"Processed {output_file}:\nExisting text:\n---\n{input_text}\n---\nAppended:\n---\n{text}\n---\nOutput file: {output_file}\n\n")
+    print(f"Processed {output_file}:\nExisting text:\n---\n{input_text}\n---\nAppended:\n---\n{text}\n---\nOutput file: {output_file}\n\n", file=sys.stderr)
     
 
 def write_json(request: Request, data: Data, result: str) -> None:
@@ -669,7 +672,7 @@ def write_json(request: Request, data: Data, result: str) -> None:
     try:
         json_data = data.model_dump_json(indent=2)
         json_file.write_text(json_data)
-        print(f"Wrote JSON output to {json_file}:\n---\n{data.text}\n---\n\n")
+        print(f"Wrote JSON output to {json_file}:\n---\n{data.text}\n---\n\n", file=sys.stderr)
     except Exception as e:
         print(f"Error writing JSON: {e}", file=sys.stderr)
         # Even on error, try to write what we have with error info
@@ -700,14 +703,19 @@ def prepare_input(request: Request) -> InputData:
         case ProviderType.ollama:
             return prepare_input_ollama(request)
         
-def process(request: Request) -> Path | None:
+def process(request: Request) -> LastFile:
     data = request.data
+
+    if not data.text:
+        print(f"Error: No text to process for {data.input_file}", file=sys.stderr)
+        return LastFile()
+    
     output_prefix = request.output_prefix
     batch = data.batch
     config = request.config
     input_file = data.input_file
     input_base = input_file.with_name(input_file.stem)
-    print(f"= Processing {input_file} (batch {batch})\n")
+    print(f"= Processing {input_file} (batch {batch})\n", file=sys.stderr)
     output_dir = Path("./output") / f"{output_prefix}{batch:05d}"
     output_dir.mkdir(parents=True, exist_ok=True)
     err_file = output_dir / input_file.with_suffix(".err")
@@ -716,13 +724,21 @@ def process(request: Request) -> Path | None:
     output_file = data.output_file = output_dir / filename
     input_text = data.input_text = output_file.is_file() and output_file.read_text() or None
     
-    print(f"Output file: {output_file}\nRetrieved input text:\n---\n{'<NONE>' if input_text is None else input_text}\n---\nOutput file: {output_file}\n")
+    print(f"Output file: {output_file}\nRetrieved input text:\n---\n{'<NONE>' if input_text is None else input_text}\n---\nOutput file: {output_file}\n", file=sys.stderr)
 
-    response = get_aligned_text(request, input_text, config)
-    if isinstance(response, subprocess.TimeoutExpired):
-        print(f"Error: Command timed out after 5 minutes", file=sys.stderr)
-        write_output(request, data, None)
-        return None
+    #breakpoint()#  @@@ adonhwang: 2025-12-07:
+
+    if input_text is None or data.stop:
+        continued = False if data.stop else data.output_file == request.last_file.output_file
+        input_text = input_text or ""
+        response = Response(response=dict(output=dict(message=dict(content=[dict(text=json.dumps(dict(text=input_text + data.text, continued=continued)))]))))
+        print("response:\n", response)
+    else:
+        response = get_aligned_text(request, input_text, config)
+        if isinstance(response, subprocess.TimeoutExpired):
+            print(f"Error: Command timed out after 5 minutes", file=sys.stderr)
+            write_output(request, data, None)
+            return LastFile()
 
     # Strip markdown code block formatting if present
     output = response.content.strip()
@@ -731,7 +747,7 @@ def process(request: Request) -> Path | None:
     if output.endswith('```'):
         output = output[:-3]
     output = output.strip()
-    print(f"Response:\n---\n{response.content}\n---\n")#  @@@ adonhwang: 2025-12-06:
+    print(f"Response:\n---\n{response.content}\n---\n", file=sys.stderr)  #  @@@ adonhwang: 2025-12-06:
     try:
         json_data = json.loads(output)
     except json.JSONDecodeError as e:
@@ -740,16 +756,16 @@ def process(request: Request) -> Path | None:
         print(f"Filtered output:\n{output}", file=sys.stderr)
         result = Result(data=data, response=response.response, error=f"JSON parse error: {e}")
         write_output(request, response)
-        return None
+        return LastFile()
 
     result = Result(data=data, response=response.response, **json_data)
-    write_output(request, result)
+    ret = write_output(request, result)
         
-    return result.output_file
+    return ret
 
 
 def go(input_path: Path, output_prefix: str, config: Config):
-    last_file: Path | None = None
+    last_file = LastFile()
     fewshot_data = get_fewshot_data(config)
     
     if input_path.is_file():
@@ -784,7 +800,9 @@ def go(input_path: Path, output_prefix: str, config: Config):
             )
             last_file = process(request)
 
-            time.sleep(random.randint(1, 5))
+            secs = random.randint(1, 5)
+            print(f"Sleeping for {secs}...", file=sys.stderr)
+            time.sleep(secs)
     else:
         print(f"Error: {input_path} is not a valid file or directory", file=sys.stderr)
         sys.exit(1)
@@ -793,6 +811,8 @@ def go(input_path: Path, output_prefix: str, config: Config):
 def create_client(model: ModelType) -> OllamaClient | BedrockClient:
     match model.value.provider:
         case ProviderType.bedrock:
+            #breakpoint()#  @@@ adonhwang: 2025-12-07:
+            boto3.setup_default_session(profile_name="teai")
             client = boto3.client("bedrock-runtime", region_name="us-east-1")
             return client
         case ProviderType.ollama:
@@ -822,6 +842,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main():
+    #breakpoint()#  @@@ adonhwang: 2025-12-07:
     args = parse_args()
     config = create_config(args)
     input_path = Path(args.input_path).expanduser()
